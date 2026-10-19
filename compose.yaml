@@ -1,0 +1,25 @@
+services:
+  db:
+    image: postgres:16-alpine
+    container_name: codedefender-db
+
+    environment:
+      POSTGRES_DB: codedefender
+      POSTGRES_USER: codedefender
+      POSTGRES_PASSWORD: codedefender_local_dev
+    ports:
+      - "5433:5432"
+    volumes:
+      - codedefender_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U codedefender -d codedefender"
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  codedefender_postgres_data:
