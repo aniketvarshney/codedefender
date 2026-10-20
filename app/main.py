@@ -2,14 +2,25 @@ from fastapi import FastAPI, HTTPException, status
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
+from app.api.repositories import router as repositories_router
 from app.core.config import settings
 from app.db.session import engine
 
+
 app = FastAPI(
     title=settings.app_name,
-    version="0.1.0",
-    description="An evidence-grounded AI technical interview coach.",
+    version="0.2.0",
+    description=(
+        "An evidence-grounded AI technical interview coach."
+    ),
 )
+
+app.include_router(
+    repositories_router,
+    prefix="/api/v1",
+)
+
+
 @app.get("/health", tags=["health"])
 def health_check() -> dict[str, str]:
     """Check whether the API process is running."""
