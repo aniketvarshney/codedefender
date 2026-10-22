@@ -13,3 +13,6 @@ __pycache__/
 # IDE and OS files
 .DS_Store
 .vscode/
+
+# Local evaluation outputs
+/artifacts/
