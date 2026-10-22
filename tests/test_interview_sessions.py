@@ -58,7 +58,9 @@ def client():
 
 def install_fake_services(
     monkeypatch: pytest.MonkeyPatch,
-) -> None:
+) -> list[list[dict]]:
+    """Replace external services with deterministic test responses."""
+
     repository = RepositorySource(
         owner="example",
         repo_name="sample-project",
@@ -81,7 +83,11 @@ def install_fake_services(
         tree_truncated=False,
     )
 
-    async def fake_fetch_repository_source(github_url: str):
+    captured_histories: list[list[dict]] = []
+
+    async def fake_fetch_repository_source(
+        github_url: str,
+    ):
         return repository
 
     async def fake_generate_first_question(
@@ -105,7 +111,10 @@ def install_fake_services(
         difficulty,
         focus,
         generate_follow_up,
+        history=None,
     ):
+        captured_histories.append(history or [])
+
         if generate_follow_up:
             next_question = (
                 "What happens if an item does not contain "
@@ -152,12 +161,14 @@ def install_fake_services(
         fake_evaluate_answer,
     )
 
+    return captured_histories
+
 
 def test_interview_lifecycle(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    install_fake_services(monkeypatch)
+    captured_histories = install_fake_services(monkeypatch)
 
     # Start an interview.
     start_response = client.post(
@@ -180,14 +191,14 @@ def test_interview_lifecycle(
     assert start_data["status"] == "in_progress"
     assert start_data["current_question"]["turn_number"] == 1
 
-    # Submit the first answer; an adaptive follow-up should be created.
+    # Submit the first answer. The agent should create a follow-up.
     first_answer_response = client.post(
         f"/api/v1/interviews/{session_id}/answers",
         json={
             "answer": (
                 "The function loops through the items "
                 "and adds each price to the running total."
-            )
+            ),
         },
     )
 
@@ -198,10 +209,12 @@ def test_interview_lifecycle(
     assert first_answer_data["score"] == 4
     assert first_answer_data["questions_answered"] == 1
     assert first_answer_data["session_status"] == "in_progress"
-
     assert first_answer_data["next_question"]["turn_number"] == 2
 
-    # The persisted session should now point to the follow-up question.
+    # The first evaluation has no prior answered turns.
+    assert captured_histories[0] == []
+
+    # Check that the session now points to the next question.
     state_response = client.get(
         f"/api/v1/interviews/{session_id}"
     )
@@ -213,14 +226,14 @@ def test_interview_lifecycle(
     assert state_data["questions_answered"] == 1
     assert state_data["current_question"]["turn_number"] == 2
 
-    # Submit the final answer.
+    # Submit the second answer.
     second_answer_response = client.post(
         f"/api/v1/interviews/{session_id}/answers",
         json={
             "answer": (
                 "A missing price field would raise a KeyError "
                 "when the function tries to read item['price']."
-            )
+            ),
         },
     )
 
@@ -232,7 +245,15 @@ def test_interview_lifecycle(
     assert second_answer_data["session_status"] == "completed"
     assert second_answer_data["next_question"] is None
 
-    # Completed interviews should remain retrievable.
+    # The second evaluation received the previous answer and its gaps.
+    assert len(captured_histories[1]) == 1
+    assert captured_histories[1][0]["turn_number"] == 1
+    assert captured_histories[1][0]["score"] == 4
+    assert captured_histories[1][0]["gaps"] == [
+        "Could explain missing-field behavior more clearly."
+    ]
+
+    # Completed sessions remain retrievable.
     final_state = client.get(
         f"/api/v1/interviews/{session_id}"
     )

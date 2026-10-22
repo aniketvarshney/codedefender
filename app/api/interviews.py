@@ -10,6 +10,7 @@ from app.db.session import get_db
 from app.models.interview import InterviewSession, InterviewTurn
 from app.schemas.interview import (
     AnswerEvaluation,
+    AnswerSubmissionRequest,
     InterviewAnswerResponse,
     InterviewEvidence,
     InterviewPreviewRequest,
@@ -18,7 +19,6 @@ from app.schemas.interview import (
     InterviewSessionStateResponse,
     InterviewStartRequest,
     InterviewStartResponse,
-    AnswerSubmissionRequest,
 )
 from app.services.answer_evaluator import (
     AnswerEvaluatorConfigurationError,
@@ -26,6 +26,7 @@ from app.services.answer_evaluator import (
     evaluate_answer,
 )
 from app.services.question_generator import (
+    CodeEvidence,
     LLMConfigurationError,
     LLMServiceError,
     generate_first_question,
@@ -36,7 +37,6 @@ from app.services.repository_analyzer import (
     RepositorySource,
     fetch_repository_source,
 )
-from app.services.question_generator import CodeEvidence
 
 
 router = APIRouter(
@@ -100,7 +100,11 @@ async def prepare_first_question(
     return repository, evidence, generated
 
 
-def translate_generation_error(exc: Exception) -> HTTPException:
+def translate_generation_error(
+    exc: Exception,
+) -> HTTPException:
+    """Convert known service errors into HTTP errors."""
+
     if isinstance(exc, RepositoryFetchError):
         return HTTPException(
             status_code=exc.status_code,
@@ -152,7 +156,7 @@ async def create_interview_preview(
         focus=request.focus,
         question=generated["question"],
         focus_area=generated["focus_area"],
-        evidence=InterviewEvidence(
+        evidence=build_evidence_response(
             path=evidence.path,
             symbol=evidence.symbol,
             start_line=evidence.start_line,
@@ -246,8 +250,9 @@ async def submit_answer(
     request: AnswerSubmissionRequest,
     db: Annotated[Session, Depends(get_db)],
 ) -> InterviewAnswerResponse:
-    """Evaluate the current answer and optionally create a follow-up."""
+    """Evaluate an answer and generate an adaptive follow-up."""
 
+    # 1. Retrieve the interview session.
     interview_session = db.scalar(
         select(InterviewSession).where(
             InterviewSession.id == session_id
@@ -266,7 +271,7 @@ async def submit_answer(
             detail="This interview has already been completed.",
         )
 
-    # An unanswered turn is the current question.
+    # 2. Find the current unanswered question.
     current_turn = db.scalar(
         select(InterviewTurn)
         .where(
@@ -283,10 +288,39 @@ async def submit_answer(
             detail="There is no unanswered question in this session.",
         )
 
+    # 3. Determine whether another question is permitted.
     generate_follow_up = (
         current_turn.turn_number < interview_session.max_questions
     )
 
+    # 4. Retrieve the previous three answered turns.
+    previous_turns = list(
+        db.scalars(
+            select(InterviewTurn)
+            .where(
+                InterviewTurn.session_id == session_id,
+                InterviewTurn.answer.is_not(None),
+                InterviewTurn.turn_number < current_turn.turn_number,
+            )
+            .order_by(InterviewTurn.turn_number.desc())
+            .limit(3)
+        ).all()
+    )
+
+    # The query returns newest first. Send history chronologically.
+    history = [
+        {
+            "turn_number": turn.turn_number,
+            "question": turn.question,
+            "answer": turn.answer or "",
+            "score": turn.score,
+            "rubric": turn.rubric or {},
+            "gaps": turn.gaps or [],
+        }
+        for turn in reversed(previous_turns)
+    ]
+
+    # 5. Evaluate the answer using code evidence and interview history.
     try:
         evaluation: AnswerEvaluation = await evaluate_answer(
             question=current_turn.question,
@@ -296,6 +330,7 @@ async def submit_answer(
             difficulty=interview_session.difficulty,
             focus=interview_session.focus,
             generate_follow_up=generate_follow_up,
+            history=history,
         )
 
     except AnswerEvaluatorConfigurationError as exc:
@@ -310,14 +345,15 @@ async def submit_answer(
             detail=str(exc),
         ) from exc
 
+    # 6. Calculate the overall score from the rubric.
     rubric_data = evaluation.rubric.model_dump()
-
-    # Calculate the overall score deterministically from the rubric.
     rubric_values = list(rubric_data.values())
+
     overall_score = int(
         sum(rubric_values) / len(rubric_values) + 0.5
     )
 
+    # 7. Save the candidate's answer and evaluation.
     current_turn.answer = request.answer
     current_turn.score = overall_score
     current_turn.rubric = rubric_data
@@ -328,6 +364,7 @@ async def submit_answer(
 
     next_turn = None
 
+    # 8. Create a follow-up if the interview has questions remaining.
     if (
         generate_follow_up
         and evaluation.next_question
@@ -338,8 +375,6 @@ async def submit_answer(
             turn_number=current_turn.turn_number + 1,
             question=evaluation.next_question,
             focus_area=evaluation.next_focus_area,
-
-            # Preserve the code evidence used for this interview.
             evidence_path=current_turn.evidence_path,
             evidence_symbol=current_turn.evidence_symbol,
             evidence_start_line=current_turn.evidence_start_line,
@@ -354,6 +389,7 @@ async def submit_answer(
 
     interview_session.updated_at = datetime.now(timezone.utc)
 
+    # 9. Persist everything in one database transaction.
     try:
         db.commit()
         db.refresh(current_turn)
@@ -396,7 +432,7 @@ def get_interview_session(
     session_id: int,
     db: Annotated[Session, Depends(get_db)],
 ) -> InterviewSessionStateResponse:
-    """Retrieve a session and its current unanswered question."""
+    """Retrieve the session and its current unanswered question."""
 
     interview_session = db.scalar(
         select(InterviewSession).where(
@@ -413,19 +449,23 @@ def get_interview_session(
     turns = list(
         db.scalars(
             select(InterviewTurn)
-            .where(InterviewTurn.session_id == session_id)
+            .where(
+                InterviewTurn.session_id == session_id
+            )
             .order_by(InterviewTurn.turn_number)
         ).all()
     )
 
     answered_turns = [
-        turn for turn in turns
+        turn
+        for turn in turns
         if turn.answer is not None
     ]
 
     current_turn = next(
         (
-            turn for turn in reversed(turns)
+            turn
+            for turn in reversed(turns)
             if turn.answer is None
         ),
         None,
