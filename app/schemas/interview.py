@@ -1,7 +1,10 @@
 import re
-from urllib.parse import urlsplit
+
+from datetime import datetime
 from typing import Literal
-from pydantic import BaseModel, Field, field_validator
+from urllib.parse import urlsplit
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 Difficulty = Literal[
@@ -30,7 +33,6 @@ class InterviewPreviewRequest(BaseModel):
     @classmethod
     def validate_github_url(cls, value: str) -> str:
         value = value.strip()
-
         parsed = urlsplit(value)
 
         if (
@@ -79,6 +81,14 @@ class InterviewPreviewRequest(BaseModel):
         )
 
 
+class InterviewStartRequest(InterviewPreviewRequest):
+    max_questions: int = Field(
+        default=5,
+        ge=2,
+        le=10,
+    )
+
+
 class InterviewEvidence(BaseModel):
     path: str
     symbol: str
@@ -101,3 +111,100 @@ class InterviewPreviewResponse(BaseModel):
     focus_area: str
 
     evidence: InterviewEvidence
+
+
+class AnswerSubmissionRequest(BaseModel):
+    answer: str = Field(
+        min_length=1,
+        max_length=12000,
+    )
+
+    @field_validator("answer")
+    @classmethod
+    def validate_answer(cls, value: str) -> str:
+        value = value.strip()
+
+        if not value:
+            raise ValueError("Answer cannot be empty.")
+
+        return value
+
+
+class AnswerRubric(BaseModel):
+    technical_correctness: int = Field(ge=0, le=5)
+    reasoning: int = Field(ge=0, le=5)
+    code_specificity: int = Field(ge=0, le=5)
+    tradeoff_awareness: int = Field(ge=0, le=5)
+
+
+class AnswerEvaluation(BaseModel):
+    rubric: AnswerRubric
+
+    strengths: list[str]
+
+    gaps: list[str]
+
+    feedback: str = Field(min_length=5)
+
+    next_question: str | None = None
+
+    next_focus_area: str | None = None
+
+
+class InterviewQuestionResponse(BaseModel):
+    turn_id: int
+    turn_number: int
+    question: str
+    focus_area: str
+    evidence: InterviewEvidence
+
+
+class InterviewStartResponse(BaseModel):
+    session_id: int
+    repository_url: str
+    commit_sha: str
+    difficulty: Difficulty
+    focus: InterviewFocus
+    status: Literal["in_progress", "completed"]
+    max_questions: int
+    current_question: InterviewQuestionResponse
+
+
+class InterviewAnswerResponse(BaseModel):
+    session_id: int
+    evaluated_turn_number: int
+
+    score: int = Field(ge=0, le=5)
+    rubric: AnswerRubric
+
+    strengths: list[str]
+    gaps: list[str]
+    feedback: str
+
+    session_status: Literal["in_progress", "completed"]
+
+    questions_answered: int
+    max_questions: int
+
+    next_question: InterviewQuestionResponse | None
+
+
+class InterviewSessionStateResponse(BaseModel):
+    session_id: int
+    repository_url: str
+    commit_sha: str
+
+    difficulty: Difficulty
+    focus: InterviewFocus
+
+    status: Literal["in_progress", "completed"]
+
+    max_questions: int
+    questions_answered: int
+
+    current_question: InterviewQuestionResponse | None
+
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)

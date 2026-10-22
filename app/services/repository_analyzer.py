@@ -1,7 +1,8 @@
 import base64
 from dataclasses import dataclass
 from urllib.parse import quote, urlsplit
-
+from wsgiref import headers
+from app.core.config import settings
 import httpx
 
 
@@ -228,10 +229,15 @@ async def fetch_repository_source(
     )
 
     headers = {
-        "Accept": "application/vnd.github+json",
-        "X-GitHub-Api-Version": "2022-11-28",
-        "User-Agent": "CodeDefender",
-    }
+    "Accept": "application/vnd.github+json",
+    "X-GitHub-Api-Version": "2022-11-28",
+    "User-Agent": "CodeDefender",
+}
+
+    if settings.github_token:
+        headers["Authorization"] = (
+        f"Bearer {settings.github_token}"
+    )
 
     timeout = httpx.Timeout(20.0)
 
