@@ -1,7 +1,7 @@
 from fastapi import FastAPI, HTTPException, status
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
-
+from app.api.auth import router as auth_router
 from app.api.interviews import router as interviews_router
 from app.api.repositories import router as repositories_router
 from app.core.config import settings
@@ -15,7 +15,7 @@ app = FastAPI(
         "An evidence-grounded AI technical interview coach."
     ),
 )
-
+app.include_router(auth_router, prefix="/api/v1")
 app.include_router(
     repositories_router,
     prefix="/api/v1",

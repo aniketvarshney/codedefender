@@ -2,19 +2,16 @@ from dataclasses import asdict
 from datetime import datetime, timezone
 from typing import Annotated
 
-from fastapi import (
-    APIRouter,
-    Depends,
-    HTTPException,
-    Query,
-    status,
-)
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from app.core.security import get_current_user
 from app.db.session import get_db
 from app.models.interview import InterviewSession, InterviewTurn
+from app.models.user import User
+
 from app.schemas.interview import (
     AnswerEvaluation,
     AnswerSubmissionRequest,
@@ -28,11 +25,13 @@ from app.schemas.interview import (
     InterviewStartRequest,
     InterviewStartResponse,
 )
+
 from app.services.answer_evaluator import (
     AnswerEvaluatorConfigurationError,
     AnswerEvaluatorError,
     evaluate_answer,
 )
+
 from app.services.question_generator import (
     CodeEvidence,
     LLMConfigurationError,
@@ -41,14 +40,16 @@ from app.services.question_generator import (
     generate_question_for_evidence,
     select_code_candidates,
 )
-from app.services.report_generator import (
-    ReportGenerationError,
-    generate_study_report,
-)
+
 from app.services.repository_analyzer import (
     RepositoryFetchError,
     RepositorySource,
     fetch_repository_source,
+)
+
+from app.services.report_generator import (
+    ReportGenerationError,
+    generate_study_report,
 )
 
 
@@ -59,7 +60,7 @@ router = APIRouter(
 
 
 # ---------------------------------------------------------
-# Shared helpers
+# Helper functions
 # ---------------------------------------------------------
 
 
@@ -70,8 +71,6 @@ def build_evidence_response(
     end_line: int,
     excerpt: str,
 ) -> InterviewEvidence:
-    """Convert stored code evidence into an API response."""
-
     return InterviewEvidence(
         path=path,
         symbol=symbol,
@@ -84,8 +83,6 @@ def build_evidence_response(
 def question_from_turn(
     turn: InterviewTurn,
 ) -> InterviewQuestionResponse:
-    """Convert a saved interview turn into a question response."""
-
     return InterviewQuestionResponse(
         turn_id=turn.id,
         turn_number=turn.turn_number,
@@ -107,8 +104,6 @@ def evidence_key(
     start_line: int,
     end_line: int,
 ) -> tuple[str, str, int, int]:
-    """Create a stable key for identifying code evidence."""
-
     return (
         path,
         symbol,
@@ -120,8 +115,6 @@ def evidence_key(
 def evidence_key_from_turn(
     turn: InterviewTurn,
 ) -> tuple[str, str, int, int]:
-    """Get the evidence key associated with a saved turn."""
-
     return evidence_key(
         turn.evidence_path,
         turn.evidence_symbol,
@@ -133,7 +126,10 @@ def evidence_key_from_turn(
 def evidence_from_pool(
     item: dict,
 ) -> CodeEvidence | None:
-    """Restore a code-evidence object from the stored JSON pool."""
+    """Restore code evidence saved in the session's JSON pool."""
+
+    if not isinstance(item, dict):
+        return None
 
     try:
         return CodeEvidence(
@@ -147,10 +143,48 @@ def evidence_from_pool(
         return None
 
 
+async def prepare_first_question(
+    request: InterviewPreviewRequest,
+) -> tuple[
+    RepositorySource,
+    CodeEvidence,
+    dict[str, str],
+    list[CodeEvidence],
+]:
+    """Fetch a repository, build an evidence pool, and generate a question."""
+
+    repository = await fetch_repository_source(
+        request.github_url
+    )
+
+    candidates = select_code_candidates(repository)
+
+    if not candidates:
+        raise LLMServiceError(
+            "No suitable code evidence was found."
+        )
+
+    evidence = candidates[0]
+
+    generated = await generate_first_question(
+        repository=repository,
+        evidence=evidence,
+        difficulty=request.difficulty,
+        focus=request.focus,
+    )
+
+    return (
+        repository,
+        evidence,
+        generated,
+        candidates,
+    )
+
+
 def translate_generation_error(
     exc: Exception,
 ) -> HTTPException:
-    """Translate known repository and LLM errors to HTTP responses."""
+    """Convert repository and LLM errors into HTTP responses."""
 
     if isinstance(exc, RepositoryFetchError):
         return HTTPException(
@@ -173,42 +207,35 @@ def translate_generation_error(
     raise exc
 
 
-async def prepare_first_question(
-    request: InterviewPreviewRequest,
-) -> tuple[
-    RepositorySource,
-    CodeEvidence,
-    dict[str, str],
-    list[CodeEvidence],
-]:
-    """Fetch a repository, build its evidence pool, and generate a question."""
+def get_owned_session_or_404(
+    db: Session,
+    session_id: int,
+    user_id: int,
+) -> InterviewSession:
+    """
+    Retrieve a session only if it belongs to the authenticated user.
 
-    repository = await fetch_repository_source(
-        request.github_url
+    Filtering by both IDs prevents access to another user's session.
+    """
+
+    session = db.scalar(
+        select(InterviewSession).where(
+            InterviewSession.id == session_id,
+            InterviewSession.user_id == user_id,
+        )
     )
 
-    candidates = select_code_candidates(repository)
-
-    if not candidates:
-        raise LLMServiceError(
-            "No suitable code evidence was found in the repository."
+    if session is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Interview session not found.",
         )
 
-    # Use the first candidate for the initial question.
-    evidence = candidates[0]
-
-    generated = await generate_first_question(
-        repository=repository,
-        evidence=evidence,
-        difficulty=request.difficulty,
-        focus=request.focus,
-    )
-
-    return repository, evidence, generated, candidates
+    return session
 
 
 # ---------------------------------------------------------
-# 1. Preview a question without saving an interview
+# Preview an interview question
 # ---------------------------------------------------------
 
 
@@ -219,7 +246,12 @@ async def prepare_first_question(
 async def create_interview_preview(
     request: InterviewPreviewRequest,
 ) -> InterviewPreviewResponse:
-    """Generate a repository-specific question without persistence."""
+    """
+    Generate a question without creating a persistent session.
+
+    This endpoint remains public because it does not create
+    a saved interview or modify a user's interview history.
+    """
 
     try:
         (
@@ -257,7 +289,7 @@ async def create_interview_preview(
 
 
 # ---------------------------------------------------------
-# 2. Start and persist an interview session
+# Start an authenticated interview
 # ---------------------------------------------------------
 
 
@@ -268,9 +300,10 @@ async def create_interview_preview(
 )
 async def start_interview(
     request: InterviewStartRequest,
+    current_user: Annotated[User, Depends(get_current_user)],
     db: Annotated[Session, Depends(get_db)],
 ) -> InterviewStartResponse:
-    """Create an interview session and save the initial question."""
+    """Create an interview session owned by the logged-in user."""
 
     try:
         (
@@ -288,6 +321,7 @@ async def start_interview(
         raise translate_generation_error(exc) from exc
 
     interview_session = InterviewSession(
+        user_id=current_user.id,
         repository_url=repository.repo_url,
         owner=repository.owner,
         repo_name=repository.repo_name,
@@ -345,7 +379,7 @@ async def start_interview(
 
 
 # ---------------------------------------------------------
-# 3. Submit an answer, evaluate it, and generate a follow-up
+# Submit an answer and generate an adaptive follow-up
 # ---------------------------------------------------------
 
 
@@ -356,22 +390,16 @@ async def start_interview(
 async def submit_answer(
     session_id: int,
     request: AnswerSubmissionRequest,
+    current_user: Annotated[User, Depends(get_current_user)],
     db: Annotated[Session, Depends(get_db)],
 ) -> InterviewAnswerResponse:
-    """Evaluate a candidate answer and advance the interview."""
+    """Evaluate an answer and optionally generate the next question."""
 
-    # Step 1: Load the session.
-    interview_session = db.scalar(
-        select(InterviewSession).where(
-            InterviewSession.id == session_id
-        )
+    interview_session = get_owned_session_or_404(
+        db=db,
+        session_id=session_id,
+        user_id=current_user.id,
     )
-
-    if interview_session is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Interview session not found.",
-        )
 
     if interview_session.status != "in_progress":
         raise HTTPException(
@@ -379,7 +407,6 @@ async def submit_answer(
             detail="This interview has already been completed.",
         )
 
-    # Step 2: Find the current unanswered question.
     current_turn = db.scalar(
         select(InterviewTurn)
         .where(
@@ -400,17 +427,15 @@ async def submit_answer(
         current_turn.turn_number < interview_session.max_questions
     )
 
-    # Step 3: Load previous interview turns for agent memory.
     all_turns = list(
         db.scalars(
             select(InterviewTurn)
-            .where(
-                InterviewTurn.session_id == session_id
-            )
+            .where(InterviewTurn.session_id == session_id)
             .order_by(InterviewTurn.turn_number)
         ).all()
     )
 
+    # Include a limited history to support adaptive evaluation.
     prior_answered_turns = [
         turn
         for turn in all_turns
@@ -432,7 +457,7 @@ async def submit_answer(
         for turn in prior_answered_turns
     ]
 
-    # Step 4: Evaluate the candidate's answer.
+    # Evaluate the candidate's current answer.
     try:
         evaluation: AnswerEvaluation = await evaluate_answer(
             question=current_turn.question,
@@ -457,17 +482,18 @@ async def submit_answer(
             detail=str(exc),
         ) from exc
 
-    # Step 5: Select code evidence for the next question.
     next_turn = None
-    generated = None
     next_evidence = None
+    generated = None
 
+    # Generate a follow-up only when the interview has remaining turns.
     if generate_follow_up:
         used_evidence = {
             evidence_key_from_turn(turn)
             for turn in all_turns
         }
 
+        # Prefer code evidence that has not been used before.
         for item in interview_session.question_pool or []:
             candidate = evidence_from_pool(item)
 
@@ -485,8 +511,8 @@ async def submit_answer(
                 next_evidence = candidate
                 break
 
-        # A small repository may have no unused candidates.
-        # In that case, reuse the current evidence for a deeper question.
+        # Small repositories may not have enough distinct code symbols.
+        # Reusing the current evidence allows a deeper follow-up question.
         if next_evidence is None:
             next_evidence = CodeEvidence(
                 path=current_turn.evidence_path,
@@ -524,7 +550,7 @@ async def submit_answer(
                 detail=str(exc),
             ) from exc
 
-    # Step 6: Calculate the overall score from the rubric.
+    # Calculate the answer score from the four rubric dimensions.
     rubric_data = evaluation.rubric.model_dump()
     rubric_values = list(rubric_data.values())
 
@@ -532,7 +558,7 @@ async def submit_answer(
         sum(rubric_values) / len(rubric_values) + 0.5
     )
 
-    # Step 7: Save the answer and its evaluation.
+    # Persist the submitted answer and its evaluation.
     current_turn.answer = request.answer
     current_turn.score = overall_score
     current_turn.rubric = rubric_data
@@ -541,11 +567,7 @@ async def submit_answer(
     current_turn.feedback = evaluation.feedback
     current_turn.answered_at = datetime.now(timezone.utc)
 
-    if (
-        generate_follow_up
-        and generated is not None
-        and next_evidence is not None
-    ):
+    if generate_follow_up and generated and next_evidence:
         next_turn = InterviewTurn(
             session_id=interview_session.id,
             turn_number=current_turn.turn_number + 1,
@@ -565,15 +587,12 @@ async def submit_answer(
 
     interview_session.updated_at = datetime.now(timezone.utc)
 
-    # Step 8: Commit the answer and next question atomically.
     try:
         db.commit()
         db.refresh(current_turn)
 
         if next_turn is not None:
             db.refresh(next_turn)
-
-        db.refresh(interview_session)
 
     except SQLAlchemyError as exc:
         db.rollback()
@@ -603,7 +622,7 @@ async def submit_answer(
 
 
 # ---------------------------------------------------------
-# 4. Retrieve a saved interview session
+# Retrieve an authenticated interview session
 # ---------------------------------------------------------
 
 
@@ -613,28 +632,21 @@ async def submit_answer(
 )
 def get_interview_session(
     session_id: int,
+    current_user: Annotated[User, Depends(get_current_user)],
     db: Annotated[Session, Depends(get_db)],
 ) -> InterviewSessionStateResponse:
-    """Retrieve interview progress and the current unanswered question."""
+    """Retrieve interview state, restricted to the session owner."""
 
-    interview_session = db.scalar(
-        select(InterviewSession).where(
-            InterviewSession.id == session_id
-        )
+    interview_session = get_owned_session_or_404(
+        db=db,
+        session_id=session_id,
+        user_id=current_user.id,
     )
-
-    if interview_session is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Interview session not found.",
-        )
 
     turns = list(
         db.scalars(
             select(InterviewTurn)
-            .where(
-                InterviewTurn.session_id == session_id
-            )
+            .where(InterviewTurn.session_id == session_id)
             .order_by(InterviewTurn.turn_number)
         ).all()
     )
@@ -674,7 +686,7 @@ def get_interview_session(
 
 
 # ---------------------------------------------------------
-# 5. Generate and cache the final study report
+# Generate or retrieve a completed interview report
 # ---------------------------------------------------------
 
 
@@ -684,126 +696,127 @@ def get_interview_session(
 )
 async def create_interview_report(
     session_id: int,
+    current_user: Annotated[User, Depends(get_current_user)],
     db: Annotated[Session, Depends(get_db)],
     regenerate: bool = Query(default=False),
 ) -> InterviewReportResponse:
     """
     Generate a study report for a completed interview.
 
-    A saved report is reused unless regenerate=true is supplied.
+    A cached report is reused unless regenerate=true.
+    Only the user who owns the interview can retrieve the report.
     """
 
-    interview_session = db.scalar(
-        select(InterviewSession).where(
-            InterviewSession.id == session_id
-        )
+    interview_session = get_owned_session_or_404(
+        db=db,
+        session_id=session_id,
+        user_id=current_user.id,
     )
-
-    if interview_session is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Interview session not found.",
-        )
 
     if interview_session.status != "completed":
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail=(
-                "Complete the interview before generating "
-                "the final report."
-            ),
+            detail="Complete the interview before generating its report.",
         )
 
-    # Return the cached report without calling the LLM again.
+    # Return the previously saved report without another LLM request.
     if interview_session.report and not regenerate:
-        return InterviewReportResponse.model_validate(
-            interview_session.report
-        )
+        try:
+            return InterviewReportResponse.model_validate(
+                interview_session.report
+            )
+        except Exception:
+            # If an older cached value cannot be validated, regenerate it.
+            pass
 
     turns = list(
         db.scalars(
             select(InterviewTurn)
-            .where(
-                InterviewTurn.session_id == session_id,
-                InterviewTurn.answer.is_not(None),
-            )
+            .where(InterviewTurn.session_id == session_id)
             .order_by(InterviewTurn.turn_number)
         ).all()
     )
 
-    scored_turns = [
+    answered_turns = [
         turn
         for turn in turns
-        if turn.score is not None
+        if turn.answer is not None
     ]
 
-    if not scored_turns:
+    if not answered_turns:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="This interview has no evaluated answers.",
         )
 
-    dimensions = (
+    # Overall session score is the mean of per-question scores.
+    scores = [
+        turn.score
+        for turn in answered_turns
+        if turn.score is not None
+    ]
+
+    overall_score = round(
+        sum(scores) / len(scores),
+        2,
+    ) if scores else 0.0
+
+    # Calculate a mean for each of the four evaluation dimensions.
+    rubric_dimensions = (
         "technical_correctness",
         "reasoning",
         "code_specificity",
         "tradeoff_awareness",
     )
 
-    # Calculate the average score from saved answers.
-    overall_score = round(
-        sum(turn.score for turn in scored_turns)
-        / len(scored_turns),
-        2,
-    )
-
-    # Calculate each rubric average independently.
     rubric_averages = {}
 
-    for dimension in dimensions:
-        scores = [
+    for dimension in rubric_dimensions:
+        values = [
             turn.rubric[dimension]
-            for turn in scored_turns
+            for turn in answered_turns
             if (
-                turn.rubric is not None
+                isinstance(turn.rubric, dict)
                 and dimension in turn.rubric
                 and isinstance(
                     turn.rubric[dimension],
                     (int, float),
                 )
-                and not isinstance(
-                    turn.rubric[dimension],
-                    bool,
-                )
             )
         ]
 
         rubric_averages[dimension] = (
-            round(sum(scores) / len(scores), 2)
-            if scores
+            round(sum(values) / len(values), 2)
+            if values
             else 0.0
         )
 
-    turn_payload = [
+    # Pass the recorded interview data to the report generator.
+    turn_data = [
         {
             "turn_number": turn.turn_number,
             "question": turn.question,
-            "answer": turn.answer or "",
+            "focus_area": turn.focus_area,
+            "answer": turn.answer,
             "score": turn.score,
             "rubric": turn.rubric or {},
             "strengths": turn.strengths or [],
             "gaps": turn.gaps or [],
             "feedback": turn.feedback or "",
-            "evidence_path": turn.evidence_path,
-            "evidence_symbol": turn.evidence_symbol,
-            "evidence_excerpt": turn.evidence_excerpt[:1000],
+            "evidence": {
+                "path": turn.evidence_path,
+                "symbol": turn.evidence_symbol,
+                "start_line": turn.evidence_start_line,
+                "end_line": turn.evidence_end_line,
+                "excerpt": turn.evidence_excerpt,
+            },
         }
-        for turn in scored_turns
+        for turn in answered_turns
     ]
 
     try:
-        generated_content = await generate_study_report(
-            turns=turn_payload,
+        content = await generate_study_report(
+            turns=turn_data,
             difficulty=interview_session.difficulty,
             focus=interview_session.focus,
             overall_score=overall_score,
@@ -813,35 +826,33 @@ async def create_interview_report(
     except ReportGenerationError as exc:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=str(exc),
+            detail="Could not generate the interview study report.",
         ) from exc
 
-    report_generated_at = datetime.now(timezone.utc)
+    generated_at = datetime.now(timezone.utc)
 
     report = InterviewReportResponse(
         session_id=interview_session.id,
         repository_url=interview_session.repository_url,
         commit_sha=interview_session.commit_sha,
-        questions_answered=len(scored_turns),
+        questions_answered=len(answered_turns),
         overall_score=overall_score,
         rubric_averages=rubric_averages,
-        summary=generated_content.summary,
-        strengths=generated_content.strengths,
-        development_areas=generated_content.development_areas,
-        study_plan=generated_content.study_plan,
-        evaluation_limitations=(
-            generated_content.evaluation_limitations
-        ),
-        report_generated_at=report_generated_at,
+        summary=content.summary,
+        strengths=content.strengths,
+        development_areas=content.development_areas,
+        study_plan=content.study_plan,
+        evaluation_limitations=content.evaluation_limitations,
+        report_generated_at=generated_at,
     )
 
-    # Persist the serialized report for future retrieval.
+    # Store the report as JSON for later retrieval.
     interview_session.report = report.model_dump(mode="json")
-    interview_session.report_generated_at = report_generated_at
+    interview_session.report_generated_at = generated_at
+    interview_session.updated_at = generated_at
 
     try:
         db.commit()
-        db.refresh(interview_session)
 
     except SQLAlchemyError as exc:
         db.rollback()

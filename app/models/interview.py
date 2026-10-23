@@ -1,6 +1,4 @@
-from __future__ import annotations
-
-from datetime import datetime
+from datetime import datetime, timezone
 
 from sqlalchemy import (
     DateTime,
@@ -10,8 +8,6 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
-    func,
-    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -24,15 +20,24 @@ class InterviewSession(Base):
     id: Mapped[int] = mapped_column(
         Integer,
         primary_key=True,
+        index=True,
+    )
+
+    # Nullable for backward compatibility with existing sessions.
+    # New sessions must always belong to an authenticated user.
+    user_id: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
     )
 
     repository_url: Mapped[str] = mapped_column(
-        String(255),
+        String(500),
         nullable=False,
     )
 
     owner: Mapped[str] = mapped_column(
-        String(39),
+        String(100),
         nullable=False,
     )
 
@@ -42,17 +47,17 @@ class InterviewSession(Base):
     )
 
     commit_sha: Mapped[str] = mapped_column(
-        String(64),
+        String(40),
         nullable=False,
     )
 
     difficulty: Mapped[str] = mapped_column(
-        String(20),
+        String(30),
         nullable=False,
     )
 
     focus: Mapped[str] = mapped_column(
-        String(30),
+        String(50),
         nullable=False,
     )
 
@@ -63,17 +68,18 @@ class InterviewSession(Base):
 
     status: Mapped[str] = mapped_column(
         String(20),
-        nullable=False,
         default="in_progress",
-        server_default=text("'in_progress'"),
+        nullable=False,
+        index=True,
     )
 
+    # Stores the candidate functions/classes used for later questions.
     question_pool: Mapped[list[dict] | None] = mapped_column(
         JSON,
         nullable=True,
     )
 
-    # Cached final report, stored as JSON.
+    # Stores the generated report so it can be reused without another LLM call.
     report: Mapped[dict | None] = mapped_column(
         JSON,
         nullable=True,
@@ -86,18 +92,26 @@ class InterviewSession(Base):
 
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
-        server_default=func.now(),
+        default=lambda: datetime.now(timezone.utc),
         nullable=False,
     )
 
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
-        server_default=func.now(),
-        onupdate=func.now(),
+        default=lambda: datetime.now(timezone.utc),
+        onupdate=lambda: datetime.now(timezone.utc),
         nullable=False,
     )
 
-    turns: Mapped[list[InterviewTurn]] = relationship(
+    # User who owns this interview.
+    user: Mapped["User | None"] = relationship(
+        "User",
+        back_populates="sessions",
+    )
+
+    # Questions and answers belonging to this interview.
+    turns: Mapped[list["InterviewTurn"]] = relationship(
+        "InterviewTurn",
         back_populates="session",
         cascade="all, delete-orphan",
         order_by="InterviewTurn.turn_number",
@@ -111,13 +125,13 @@ class InterviewTurn(Base):
         UniqueConstraint(
             "session_id",
             "turn_number",
-            name="uq_interview_turn_session_number",
         ),
     )
 
     id: Mapped[int] = mapped_column(
         Integer,
         primary_key=True,
+        index=True,
     )
 
     session_id: Mapped[int] = mapped_column(
@@ -140,10 +154,11 @@ class InterviewTurn(Base):
     )
 
     focus_area: Mapped[str] = mapped_column(
-        String(200),
+        String(150),
         nullable=False,
     )
 
+    # Code evidence supporting the generated question.
     evidence_path: Mapped[str] = mapped_column(
         String(500),
         nullable=False,
@@ -169,6 +184,7 @@ class InterviewTurn(Base):
         nullable=False,
     )
 
+    # These fields remain NULL until the candidate submits an answer.
     answer: Mapped[str | None] = mapped_column(
         Text,
         nullable=True,
@@ -201,7 +217,7 @@ class InterviewTurn(Base):
 
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
-        server_default=func.now(),
+        default=lambda: datetime.now(timezone.utc),
         nullable=False,
     )
 
@@ -210,6 +226,7 @@ class InterviewTurn(Base):
         nullable=True,
     )
 
-    session: Mapped[InterviewSession] = relationship(
+    session: Mapped["InterviewSession"] = relationship(
+        "InterviewSession",
         back_populates="turns",
     )
