@@ -4,8 +4,17 @@ from datetime import datetime
 from typing import Literal
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_validator,
+)
 
+
+# =========================================================
+# Shared types
+# =========================================================
 
 Difficulty = Literal[
     "junior",
@@ -22,6 +31,10 @@ InterviewFocus = Literal[
 ]
 
 
+# =========================================================
+# Repository and interview request schemas
+# =========================================================
+
 class InterviewPreviewRequest(BaseModel):
     github_url: str
 
@@ -33,7 +46,13 @@ class InterviewPreviewRequest(BaseModel):
     @classmethod
     def validate_github_url(cls, value: str) -> str:
         value = value.strip()
-        parsed = urlsplit(value)
+
+        try:
+            parsed = urlsplit(value)
+        except ValueError as exc:
+            raise ValueError(
+                "Invalid GitHub repository URL."
+            ) from exc
 
         if (
             parsed.scheme.lower() != "https"
@@ -89,6 +108,27 @@ class InterviewStartRequest(InterviewPreviewRequest):
     )
 
 
+class AnswerSubmissionRequest(BaseModel):
+    answer: str = Field(
+        min_length=1,
+        max_length=12000,
+    )
+
+    @field_validator("answer")
+    @classmethod
+    def validate_answer(cls, value: str) -> str:
+        value = value.strip()
+
+        if not value:
+            raise ValueError("Answer cannot be empty.")
+
+        return value
+
+
+# =========================================================
+# Evidence schemas
+# =========================================================
+
 class InterviewEvidence(BaseModel):
     path: str
     symbol: str
@@ -96,6 +136,10 @@ class InterviewEvidence(BaseModel):
     end_line: int
     excerpt: str
 
+
+# =========================================================
+# Preview response
+# =========================================================
 
 class InterviewPreviewResponse(BaseModel):
     repository_url: str
@@ -113,22 +157,9 @@ class InterviewPreviewResponse(BaseModel):
     evidence: InterviewEvidence
 
 
-class AnswerSubmissionRequest(BaseModel):
-    answer: str = Field(
-        min_length=1,
-        max_length=12000,
-    )
-
-    @field_validator("answer")
-    @classmethod
-    def validate_answer(cls, value: str) -> str:
-        value = value.strip()
-
-        if not value:
-            raise ValueError("Answer cannot be empty.")
-
-        return value
-
+# =========================================================
+# Answer evaluation and rubric
+# =========================================================
 
 class AnswerRubric(BaseModel):
     technical_correctness: int = Field(ge=0, le=5)
@@ -151,34 +182,52 @@ class AnswerEvaluation(BaseModel):
     next_focus_area: str | None = None
 
 
+# =========================================================
+# Interview question response
+# =========================================================
+
 class InterviewQuestionResponse(BaseModel):
     turn_id: int
     turn_number: int
+
     question: str
     focus_area: str
+
     evidence: InterviewEvidence
 
 
+# =========================================================
+# Interview session responses
+# =========================================================
+
 class InterviewStartResponse(BaseModel):
     session_id: int
+
     repository_url: str
     commit_sha: str
+
     difficulty: Difficulty
     focus: InterviewFocus
+
     status: Literal["in_progress", "completed"]
+
     max_questions: int
+
     current_question: InterviewQuestionResponse
 
 
 class InterviewAnswerResponse(BaseModel):
     session_id: int
+
     evaluated_turn_number: int
 
     score: int = Field(ge=0, le=5)
+
     rubric: AnswerRubric
 
     strengths: list[str]
     gaps: list[str]
+
     feedback: str
 
     session_status: Literal["in_progress", "completed"]
@@ -191,6 +240,7 @@ class InterviewAnswerResponse(BaseModel):
 
 class InterviewSessionStateResponse(BaseModel):
     session_id: int
+
     repository_url: str
     commit_sha: str
 
@@ -207,4 +257,118 @@ class InterviewSessionStateResponse(BaseModel):
     created_at: datetime
     updated_at: datetime
 
-    model_config = ConfigDict(from_attributes=True)
+    model_config = ConfigDict(
+        from_attributes=True,
+    )
+
+
+# =========================================================
+# Personalized study plan schemas
+# =========================================================
+
+class StudyPlanItem(BaseModel):
+    priority: Literal["high", "medium", "low"]
+
+    topic: str = Field(
+        min_length=2,
+        max_length=200,
+    )
+
+    reason: str = Field(
+        min_length=5,
+        max_length=1000,
+    )
+
+    learning_actions: list[str] = Field(
+        min_length=1,
+        max_length=5,
+    )
+
+    practice_task: str = Field(
+        min_length=5,
+        max_length=1500,
+    )
+
+    success_criterion: str = Field(
+        min_length=5,
+        max_length=1000,
+    )
+
+
+class StudyReportContent(BaseModel):
+    summary: str = Field(
+        min_length=20,
+        max_length=3000,
+    )
+
+    strengths: list[str] = Field(
+        max_length=10,
+    )
+
+    development_areas: list[str] = Field(
+        max_length=10,
+    )
+
+    study_plan: list[StudyPlanItem] = Field(
+        min_length=1,
+        max_length=5,
+    )
+
+    evaluation_limitations: str = Field(
+        min_length=10,
+        max_length=2000,
+    )
+
+
+# =========================================================
+# Report scoring schemas
+# =========================================================
+
+class RubricAverages(BaseModel):
+    technical_correctness: float = Field(
+        ge=0,
+        le=5,
+    )
+
+    reasoning: float = Field(
+        ge=0,
+        le=5,
+    )
+
+    code_specificity: float = Field(
+        ge=0,
+        le=5,
+    )
+
+    tradeoff_awareness: float = Field(
+        ge=0,
+        le=5,
+    )
+
+
+class InterviewReportResponse(BaseModel):
+    session_id: int
+
+    repository_url: str
+    commit_sha: str
+
+    questions_answered: int
+
+    overall_score: float = Field(
+        ge=0,
+        le=5,
+    )
+
+    rubric_averages: RubricAverages
+
+    summary: str
+
+    strengths: list[str]
+
+    development_areas: list[str]
+
+    study_plan: list[StudyPlanItem]
+
+    evaluation_limitations: str
+
+    report_generated_at: datetime
