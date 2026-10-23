@@ -58,8 +58,8 @@ def client():
 
 def install_fake_services(
     monkeypatch: pytest.MonkeyPatch,
-) -> list[list[dict]]:
-    """Replace external services with deterministic test responses."""
+) -> tuple[list[list[dict]], list[str]]:
+    """Replace GitHub and LLM services with deterministic fakes."""
 
     repository = RepositorySource(
         owner="example",
@@ -77,6 +77,16 @@ def install_fake_services(
                     "    for item in items:\n"
                     "        total += item['price']\n"
                     "    return total\n"
+                    "\n"
+                    "def calculate_average(items):\n"
+                    "    total = 0\n"
+                    "    count = 0\n"
+                    "    for item in items:\n"
+                    "        total += item['price']\n"
+                    "        count += 1\n"
+                    "    if count == 0:\n"
+                    "        return 0\n"
+                    "    return total / count\n"
                 ),
             )
         ],
@@ -84,10 +94,9 @@ def install_fake_services(
     )
 
     captured_histories: list[list[dict]] = []
+    generated_symbols: list[str] = []
 
-    async def fake_fetch_repository_source(
-        github_url: str,
-    ):
+    async def fake_fetch_repository_source(github_url: str):
         return repository
 
     async def fake_generate_first_question(
@@ -98,9 +107,27 @@ def install_fake_services(
     ):
         return {
             "question": (
-                "How does calculate_total compute a result?"
+                f"Explain how {evidence.symbol} works."
             ),
-            "focus_area": "Python data handling",
+            "focus_area": "Python implementation",
+        }
+
+    async def fake_generate_question_for_evidence(
+        owner,
+        repo_name,
+        evidence,
+        difficulty,
+        focus,
+        previous_questions=None,
+        learning_gaps=None,
+    ):
+        generated_symbols.append(evidence.symbol)
+
+        return {
+            "question": (
+                f"What edge cases should {evidence.symbol} handle?"
+            ),
+            "focus_area": "Error handling and edge cases",
         }
 
     async def fake_evaluate_answer(
@@ -113,17 +140,8 @@ def install_fake_services(
         generate_follow_up,
         history=None,
     ):
+        assert generate_follow_up is False
         captured_histories.append(history or [])
-
-        if generate_follow_up:
-            next_question = (
-                "What happens if an item does not contain "
-                "the expected price field?"
-            )
-            next_focus_area = "Error handling and edge cases"
-        else:
-            next_question = None
-            next_focus_area = None
 
         return AnswerEvaluation(
             rubric=AnswerRubric(
@@ -133,17 +151,17 @@ def install_fake_services(
                 tradeoff_awareness=3,
             ),
             strengths=[
-                "Identifies the role of the loop.",
+                "Identifies the main implementation behavior.",
             ],
             gaps=[
-                "Could explain missing-field behavior more clearly.",
+                "Could explain edge cases more clearly.",
             ],
             feedback=(
                 "The answer explains the main operation. "
-                "Consider discussing invalid input and edge cases."
+                "Consider discussing edge cases."
             ),
-            next_question=next_question,
-            next_focus_area=next_focus_area,
+            next_question=None,
+            next_focus_area=None,
         )
 
     monkeypatch.setattr(
@@ -157,20 +175,26 @@ def install_fake_services(
     )
 
     monkeypatch.setattr(
+        "app.api.interviews.generate_question_for_evidence",
+        fake_generate_question_for_evidence,
+    )
+
+    monkeypatch.setattr(
         "app.api.interviews.evaluate_answer",
         fake_evaluate_answer,
     )
 
-    return captured_histories
+    return captured_histories, generated_symbols
 
 
-def test_interview_lifecycle(
+def test_interview_uses_different_code_evidence(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    captured_histories = install_fake_services(monkeypatch)
+    captured_histories, generated_symbols = install_fake_services(
+        monkeypatch
+    )
 
-    # Start an interview.
     start_response = client.post(
         "/api/v1/interviews/start",
         json={
@@ -188,17 +212,20 @@ def test_interview_lifecycle(
     start_data = start_response.json()
     session_id = start_data["session_id"]
 
-    assert start_data["status"] == "in_progress"
-    assert start_data["current_question"]["turn_number"] == 1
+    first_symbol = (
+        start_data["current_question"]["evidence"]["symbol"]
+    )
 
-    # Submit the first answer. The agent should create a follow-up.
+    assert start_data["status"] == "in_progress"
+    assert captured_histories == []
+
     first_answer_response = client.post(
         f"/api/v1/interviews/{session_id}/answers",
         json={
             "answer": (
                 "The function loops through the items "
-                "and adds each price to the running total."
-            ),
+                "and adds their prices."
+            )
         },
     )
 
@@ -209,12 +236,21 @@ def test_interview_lifecycle(
     assert first_answer_data["score"] == 4
     assert first_answer_data["questions_answered"] == 1
     assert first_answer_data["session_status"] == "in_progress"
-    assert first_answer_data["next_question"]["turn_number"] == 2
 
-    # The first evaluation has no prior answered turns.
+    next_question = first_answer_data["next_question"]
+
+    assert next_question is not None
+    assert next_question["turn_number"] == 2
+
+    second_symbol = next_question["evidence"]["symbol"]
+
+    assert second_symbol != first_symbol
+    assert generated_symbols == [second_symbol]
+
+    # First evaluation contains no prior interview answers.
     assert captured_histories[0] == []
 
-    # Check that the session now points to the next question.
+    # Retrieve the stored session and current question.
     state_response = client.get(
         f"/api/v1/interviews/{session_id}"
     )
@@ -224,16 +260,19 @@ def test_interview_lifecycle(
     state_data = state_response.json()
 
     assert state_data["questions_answered"] == 1
-    assert state_data["current_question"]["turn_number"] == 2
+    assert (
+        state_data["current_question"]["evidence"]["symbol"]
+        == second_symbol
+    )
 
-    # Submit the second answer.
     second_answer_response = client.post(
         f"/api/v1/interviews/{session_id}/answers",
         json={
             "answer": (
-                "A missing price field would raise a KeyError "
-                "when the function tries to read item['price']."
-            ),
+                "A missing price key can raise KeyError. "
+                "The implementation also needs to consider "
+                "the empty collection case."
+            )
         },
     )
 
@@ -245,12 +284,14 @@ def test_interview_lifecycle(
     assert second_answer_data["session_status"] == "completed"
     assert second_answer_data["next_question"] is None
 
-    # The second evaluation received the previous answer and its gaps.
+    # The second evaluation received the first answer's saved history.
+    assert len(captured_histories) == 2
     assert len(captured_histories[1]) == 1
     assert captured_histories[1][0]["turn_number"] == 1
     assert captured_histories[1][0]["score"] == 4
+
     assert captured_histories[1][0]["gaps"] == [
-        "Could explain missing-field behavior more clearly."
+        "Could explain edge cases more clearly."
     ]
 
     # Completed sessions remain retrievable.

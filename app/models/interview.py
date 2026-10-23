@@ -68,6 +68,13 @@ class InterviewSession(Base):
         server_default=text("'in_progress'"),
     )
 
+    # NEW: Candidate code snippets available for this interview.
+    # Nullable so existing database records remain compatible.
+    question_pool: Mapped[list[dict] | None] = mapped_column(
+        JSON,
+        nullable=True,
+    )
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         server_default=func.now(),
