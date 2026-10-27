@@ -1,0 +1,81 @@
+name: CodeDefender CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: codedefender-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Python tests
+    runs-on: ubuntu-latest
+
+    # Test-only values. Never use real API credentials in CI tests.
+    env:
+      APP_ENV: test
+      DATABASE_URL: sqlite:///./ci.db
+      GROQ_API_KEY: test-only-key
+      LLM_BASE_URL: https://api.groq.com/openai/v1
+      LLM_MODEL: openai/gpt-oss-20b
+      AUTH_SECRET_KEY: ci-test-secret-key-0123456789-abcdef-0123456789
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+          python -m pip install pytest
+
+      - name: Check Python syntax
+        run: |
+          python -m compileall -q app
+
+      - name: Run automated tests
+        run: |
+          python -m pytest -q --ignore=tests/test_container_smoke.py
+
+  docker-build:
+    name: Build Docker image
+    runs-on: ubuntu-latest
+    needs: test
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build CodeDefender image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ./Dockerfile
+          tags: codedefender:ci
+          push: false
+          load: true
+
+      - name: Verify image was built
+        run: |
+          docker image inspect codedefender:ci
