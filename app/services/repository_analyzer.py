@@ -1,9 +1,11 @@
+import asyncio
 import base64
 from dataclasses import dataclass
 from urllib.parse import quote, urlsplit
-from wsgiref import headers
-from app.core.config import settings
+
 import httpx
+
+from app.core.config import settings
 
 
 GITHUB_API = "https://api.github.com"
@@ -11,6 +13,28 @@ GITHUB_API = "https://api.github.com"
 MAX_FILES = 8
 MAX_FILE_BYTES = 25_000
 MAX_TOTAL_SOURCE_CHARS = 35_000
+
+# Retry policy: two retries after the initial request.
+GITHUB_MAX_RETRIES = 2
+GITHUB_RETRY_BACKOFF_SECONDS = 0.5
+
+# Retry only selected temporary HTTP failures.
+# Do not automatically retry 403, 404, or 429.
+GITHUB_RETRYABLE_STATUS_CODES = {
+    408,
+    500,
+    502,
+    503,
+    504,
+}
+
+# Explicit timeout for each phase of an HTTP request.
+GITHUB_TIMEOUT = httpx.Timeout(
+    connect=3.05,
+    read=15.0,
+    write=10.0,
+    pool=5.0,
+)
 
 IGNORED_DIRECTORIES = {
     ".git",
@@ -110,6 +134,8 @@ def _github_priority(path: str) -> tuple[int, int, str]:
 
 
 def _raise_for_github_response(response: httpx.Response) -> None:
+    """Translate GitHub HTTP errors into safe application errors."""
+
     if response.status_code < 400:
         return
 
@@ -118,6 +144,12 @@ def _raise_for_github_response(response: httpx.Response) -> None:
             404,
             "Repository or requested source was not found. "
             "Check that the repository is public.",
+        )
+
+    if response.status_code == 429:
+        raise RepositoryFetchError(
+            429,
+            "GitHub API rate limit reached. Try again later.",
         )
 
     if response.status_code == 403:
@@ -137,6 +169,12 @@ def _raise_for_github_response(response: httpx.Response) -> None:
             "or the GitHub API rate limit.",
         )
 
+    if response.status_code == 408:
+        raise RepositoryFetchError(
+            504,
+            "GitHub request timed out.",
+        )
+
     raise RepositoryFetchError(
         502,
         f"GitHub API returned HTTP {response.status_code}.",
@@ -148,34 +186,94 @@ async def _get_json(
     url: str,
     params: dict | None = None,
 ) -> dict:
-    try:
-        response = await client.get(
-            url,
-            params=params,
-        )
-    except httpx.TimeoutException as exc:
-        raise RepositoryFetchError(
-            504,
-            "GitHub request timed out.",
-        ) from exc
-    except httpx.RequestError as exc:
-        raise RepositoryFetchError(
-            502,
-            "Unable to connect to GitHub.",
-        ) from exc
+    """
+    Make a GitHub GET request with bounded retries and backoff.
 
-    _raise_for_github_response(response)
+    Retries:
+    - Request timeouts
+    - Temporary network errors
+    - Selected temporary HTTP responses
 
-    try:
-        return response.json()
-    except ValueError as exc:
-        raise RepositoryFetchError(
-            502,
-            "GitHub returned an invalid JSON response.",
-        ) from exc
+    Does not retry invalid repositories or rate-limit responses.
+    """
+
+    for attempt in range(GITHUB_MAX_RETRIES + 1):
+        try:
+            response = await client.get(
+                url,
+                params=params,
+            )
+
+        except httpx.TimeoutException as exc:
+            if attempt < GITHUB_MAX_RETRIES:
+                delay = (
+                    GITHUB_RETRY_BACKOFF_SECONDS
+                    * (2**attempt)
+                )
+                await asyncio.sleep(delay)
+                continue
+
+            raise RepositoryFetchError(
+                504,
+                "GitHub request timed out after retries.",
+            ) from exc
+
+        except httpx.RequestError as exc:
+            if attempt < GITHUB_MAX_RETRIES:
+                delay = (
+                    GITHUB_RETRY_BACKOFF_SECONDS
+                    * (2**attempt)
+                )
+                await asyncio.sleep(delay)
+                continue
+
+            raise RepositoryFetchError(
+                502,
+                "Unable to connect to GitHub after retries.",
+            ) from exc
+
+        # Retry selected temporary HTTP errors.
+        if (
+            response.status_code
+            in GITHUB_RETRYABLE_STATUS_CODES
+            and attempt < GITHUB_MAX_RETRIES
+        ):
+            delay = (
+                GITHUB_RETRY_BACKOFF_SECONDS
+                * (2**attempt)
+            )
+            await asyncio.sleep(delay)
+            continue
+
+        # Handle final responses and non-retryable errors.
+        _raise_for_github_response(response)
+
+        try:
+            data = response.json()
+        except ValueError as exc:
+            raise RepositoryFetchError(
+                502,
+                "GitHub returned an invalid JSON response.",
+            ) from exc
+
+        if not isinstance(data, dict):
+            raise RepositoryFetchError(
+                502,
+                "GitHub returned an unexpected response format.",
+            )
+
+        return data
+
+    # The loop always returns or raises. This is a defensive fallback.
+    raise RepositoryFetchError(
+        502,
+        "Unable to retrieve repository data from GitHub.",
+    )
 
 
 def _select_python_entries(tree: list[dict]) -> list[dict]:
+    """Select eligible Python files, prioritizing application code."""
+
     eligible = []
 
     for entry in tree:
@@ -229,21 +327,19 @@ async def fetch_repository_source(
     )
 
     headers = {
-    "Accept": "application/vnd.github+json",
-    "X-GitHub-Api-Version": "2022-11-28",
-    "User-Agent": "CodeDefender",
-}
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "CodeDefender",
+    }
 
     if settings.github_token:
         headers["Authorization"] = (
-        f"Bearer {settings.github_token}"
-    )
-
-    timeout = httpx.Timeout(20.0)
+            f"Bearer {settings.github_token}"
+        )
 
     async with httpx.AsyncClient(
         headers=headers,
-        timeout=timeout,
+        timeout=GITHUB_TIMEOUT,
         follow_redirects=False,
     ) as client:
 
@@ -272,13 +368,11 @@ async def fetch_repository_source(
 
         commit_data = await _get_json(
             client,
-            (
-                f"{repo_api_url}/commits/"
-                f"{branch_path}"
-            ),
+            f"{repo_api_url}/commits/{branch_path}",
         )
 
         commit_sha = commit_data.get("sha")
+
         tree_sha = (
             commit_data.get("commit", {})
             .get("tree", {})
@@ -319,10 +413,7 @@ async def fetch_repository_source(
 
             blob = await _get_json(
                 client,
-                (
-                    f"{repo_api_url}/git/blobs/"
-                    f"{entry['sha']}"
-                ),
+                f"{repo_api_url}/git/blobs/{entry['sha']}",
             )
 
             if blob.get("encoding") != "base64":
@@ -337,6 +428,7 @@ async def fetch_repository_source(
                     "utf-8",
                     errors="replace",
                 )
+
             except (ValueError, UnicodeError):
                 continue
 

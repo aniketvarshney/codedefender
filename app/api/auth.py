@@ -1,11 +1,9 @@
 from typing import Annotated
-
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordRequestForm
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
-
 from app.core.security import (
     create_access_token,
     get_current_user,
@@ -19,7 +17,7 @@ from app.schemas.auth import (
     UserCreate,
     UserResponse,
 )
-
+from app.core.rate_limiter import rate_limit
 
 router = APIRouter(
     prefix="/auth",
@@ -30,7 +28,16 @@ router = APIRouter(
 @router.post(
     "/register",
     response_model=UserResponse,
-    status_code=status.HTTP_201_CREATED,
+    status_code=201,
+    dependencies=[
+        Depends(
+            rate_limit(
+                scope="auth_register",
+                limit=5,
+                window_seconds=3600,
+            )
+        )
+    ],
 )
 def register_user(
     payload: UserCreate,
@@ -73,6 +80,15 @@ def register_user(
 @router.post(
     "/token",
     response_model=TokenResponse,
+    dependencies=[
+    Depends(
+        rate_limit(
+            scope="auth_token",
+            limit=5,
+            window_seconds=60,
+        )
+    )
+]
 )
 def login(
     form_data: Annotated[

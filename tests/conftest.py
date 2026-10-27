@@ -6,6 +6,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
+from app.core.rate_limiter import rate_limiter
 
 # Set test-only defaults before importing the application settings.
 os.environ.setdefault(
@@ -44,6 +45,7 @@ TestingSessionLocal = sessionmaker(
 
 @pytest.fixture(autouse=True)
 def reset_test_database():
+    rate_limiter.clear()
     """
     Give each test a clean database.
 

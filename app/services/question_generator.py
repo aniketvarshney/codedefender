@@ -1,6 +1,7 @@
 import ast
 import json
 import re
+from app.core.llm_http import post_chat_completion
 
 from dataclasses import dataclass
 
@@ -294,94 +295,21 @@ Requirements:
     }
 
     try:
-        async with httpx.AsyncClient(
-            timeout=httpx.Timeout(45.0),
-        ) as client:
-            response = await client.post(
-                url,
-                headers=headers,
-                json=payload,
-            )
-
-        if response.status_code >= 400:
-            raise LLMServiceError(
-                f"LLM provider returned HTTP {response.status_code}. "
-                "Check the provider configuration and quota."
-            )
-
-        response_data = response.json()
-        content = response_data["choices"][0]["message"]["content"]
-
-        if not isinstance(content, str):
-            raise LLMServiceError(
-                "The LLM returned an unsupported response format."
-            )
-
-        content = re.sub(
-            r"^```(?:json)?\s*|\s*```$",
-            "",
-            content.strip(),
-            flags=re.IGNORECASE,
-        )
-
-        result = json.loads(content)
-
-        question = result.get("question")
-        focus_area = result.get("focus_area")
-
-        if (
-            not isinstance(question, str)
-            or len(question.strip()) < 10
-            or not isinstance(focus_area, str)
-            or not focus_area.strip()
-        ):
-            raise LLMServiceError(
-                "The model returned an incomplete question."
-            )
-
-        normalized_question = " ".join(
-            question.lower().split()
-        )
-
-        normalized_previous = {
-            " ".join(item.lower().split())
-            for item in (previous_questions or [])
-        }
-
-        if normalized_question in normalized_previous:
-            raise LLMServiceError(
-                "The model repeated a previous question. "
-                "Please retry the request."
-            )
-
-        return {
-            "question": question.strip(),
-            "focus_area": focus_area.strip(),
-        }
-
-    except LLMServiceError:
-        raise
+        response = await post_chat_completion(
+        url=url,
+        headers=headers,
+        payload=payload,
+    )
 
     except httpx.TimeoutException as exc:
         raise LLMServiceError(
-            "The LLM request timed out."
-        ) from exc
+        "The LLM provider request timed out."
+    ) from exc
 
     except httpx.RequestError as exc:
         raise LLMServiceError(
-            "Unable to connect to the LLM provider."
-        ) from exc
-
-    except (
-        ValueError,
-        KeyError,
-        IndexError,
-        TypeError,
-    ) as exc:
-        raise LLMServiceError(
-            "The LLM response could not be parsed."
-        ) from exc
-
+        "Unable to connect to the LLM provider."
+    ) from exc
 
 async def generate_first_question(
     repository: RepositorySource,

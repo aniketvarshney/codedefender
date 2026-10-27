@@ -51,7 +51,7 @@ from app.services.report_generator import (
     ReportGenerationError,
     generate_study_report,
 )
-
+from app.core.rate_limiter import rate_limit
 
 router = APIRouter(
     prefix="/interviews",
@@ -242,6 +242,15 @@ def get_owned_session_or_404(
 @router.post(
     "/preview",
     response_model=InterviewPreviewResponse,
+    dependencies=[
+    Depends(
+        rate_limit(
+            scope="interview_preview",
+            limit=10,
+            window_seconds=60,
+        )
+    )
+]
 )
 async def create_interview_preview(
     request: InterviewPreviewRequest,
@@ -297,6 +306,15 @@ async def create_interview_preview(
     "/start",
     response_model=InterviewStartResponse,
     status_code=status.HTTP_201_CREATED,
+    dependencies=[
+    Depends(
+        rate_limit(
+            scope="interview_start",
+            limit=5,
+            window_seconds=60,
+        )
+    )
+]
 )
 async def start_interview(
     request: InterviewStartRequest,
@@ -386,6 +404,15 @@ async def start_interview(
 @router.post(
     "/{session_id}/answers",
     response_model=InterviewAnswerResponse,
+    dependencies=[
+    Depends(
+        rate_limit(
+            scope="interview_answers",
+            limit=10,
+            window_seconds=60,
+        )
+    )
+]
 )
 async def submit_answer(
     session_id: int,
@@ -693,6 +720,15 @@ def get_interview_session(
 @router.post(
     "/{session_id}/report",
     response_model=InterviewReportResponse,
+    dependencies=[
+    Depends(
+        rate_limit(
+            scope="interview_report",
+            limit=5,
+            window_seconds=60,
+        )
+    )
+]
 )
 async def create_interview_report(
     session_id: int,

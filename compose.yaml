@@ -7,10 +7,13 @@ services:
       POSTGRES_DB: codedefender
       POSTGRES_USER: codedefender
       POSTGRES_PASSWORD: codedefender_local_dev
+
     ports:
       - "5433:5432"
+
     volumes:
       - codedefender_postgres_data:/var/lib/postgresql/data
+
     healthcheck:
       test:
         [
@@ -20,6 +23,28 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+
+    container_name: codedefender-api
+    init: true
+    restart: unless-stopped
+
+    env_file:
+      - .env
+
+    environment:
+      DATABASE_URL: postgresql+psycopg://codedefender:codedefender_local_dev@db:5432/codedefender
+
+    ports:
+      - "8000:8000"
+
+    depends_on:
+      db:
+        condition: service_healthy
 
 volumes:
   codedefender_postgres_data:

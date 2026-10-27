@@ -6,7 +6,7 @@ from pydantic import ValidationError
 
 from app.core.config import settings
 from app.schemas.interview import StudyReportContent
-
+from app.core.llm_http import post_chat_completion
 
 class ReportGenerationError(Exception):
     """Raised when a study report cannot be generated."""
@@ -135,59 +135,18 @@ Priority must be "high", "medium", or "low".
     }
 
     try:
-        async with httpx.AsyncClient(
-            timeout=httpx.Timeout(45.0),
-        ) as client:
-            response = await client.post(
-                url,
-                headers=headers,
-                json=payload,
-            )
-
-        if response.status_code >= 400:
-            raise ReportGenerationError(
-                f"LLM provider returned HTTP {response.status_code}."
-            )
-
-        response_data = response.json()
-        content = response_data["choices"][0]["message"]["content"]
-
-        if not isinstance(content, str):
-            raise ReportGenerationError(
-                "The LLM returned an unsupported response format."
-            )
-
-        content = re.sub(
-            r"^```(?:json)?\s*|\s*```$",
-            "",
-            content.strip(),
-            flags=re.IGNORECASE,
-        )
-
-        return StudyReportContent.model_validate(
-            json.loads(content)
-        )
-
-    except ReportGenerationError:
-        raise
+        response = await post_chat_completion(
+        url=url,
+        headers=headers,
+        payload=payload,
+    )
 
     except httpx.TimeoutException as exc:
         raise ReportGenerationError(
-            "Study report generation timed out."
-        ) from exc
+        "The LLM provider request timed out."
+    ) from exc
 
     except httpx.RequestError as exc:
         raise ReportGenerationError(
-            "Unable to connect to the LLM provider."
-        ) from exc
-
-    except (
-        ValueError,
-        KeyError,
-        IndexError,
-        TypeError,
-        ValidationError,
-    ) as exc:
-        raise ReportGenerationError(
-            "The LLM returned an invalid study report."
-        ) from exc
+        "Unable to connect to the LLM provider."
+    ) from exc
