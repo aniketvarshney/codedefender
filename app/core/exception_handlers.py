@@ -149,6 +149,8 @@ async def unexpected_exception_handler(
         request.method,
         request.url.path,
         type(exc).__name__,
+        # Log the traceback in the local backend terminal only.
+        exc_info=(type(exc), exc, exc.__traceback__),
     )
 
     return error_response(
@@ -156,7 +158,6 @@ async def unexpected_exception_handler(
         500,
         "An unexpected server error occurred.",
     )
-
 
 def register_exception_handlers(app: FastAPI) -> None:
     """

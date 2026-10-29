@@ -39,6 +39,7 @@ from app.services.question_generator import (
     generate_first_question,
     generate_question_for_evidence,
     select_code_candidates,
+    select_least_used_candidate,
 )
 
 from app.services.repository_analyzer import (
@@ -51,7 +52,9 @@ from app.services.report_generator import (
     ReportGenerationError,
     generate_study_report,
 )
+
 from app.core.rate_limiter import rate_limit
+
 
 router = APIRouter(
     prefix="/interviews",
@@ -143,34 +146,159 @@ def evidence_from_pool(
         return None
 
 
+def load_repository_history(
+    db: Session,
+    user_id: int,
+    owner: str,
+    repo_name: str,
+    *,
+    exclude_session_id: int | None = None,
+    limit: int = 100,
+) -> list[InterviewTurn]:
+    """
+    Return recent turns for one user and repository.
+
+    The query is newest-first for efficient limiting. The returned list
+    is reversed so consumers receive chronological question history.
+    """
+
+    statement = (
+        select(InterviewTurn)
+        .join(
+            InterviewSession,
+            InterviewTurn.session_id == InterviewSession.id,
+        )
+        .where(
+            InterviewSession.user_id == user_id,
+            InterviewSession.owner == owner,
+            InterviewSession.repo_name == repo_name,
+        )
+        .order_by(
+            InterviewTurn.created_at.desc(),
+            InterviewTurn.id.desc(),
+        )
+        .limit(limit)
+    )
+
+    if exclude_session_id is not None:
+        statement = statement.where(
+            InterviewSession.id != exclude_session_id
+        )
+
+    turns = list(db.scalars(statement).all())
+    turns.reverse()
+
+    return turns
+
+
+def build_evidence_usage(
+    turns: list[InterviewTurn],
+) -> dict[tuple[str, str], int]:
+    """Count how often each path and symbol appears in the supplied turns."""
+
+    usage: dict[tuple[str, str], int] = {}
+
+    for turn in turns:
+        key = (
+            turn.evidence_path.lower(),
+            turn.evidence_symbol.lower(),
+        )
+
+        usage[key] = usage.get(key, 0) + 1
+
+    return usage
+
+
+def questions_from_turns(
+    turns: list[InterviewTurn],
+    limit: int = 25,
+) -> list[str]:
+    """Extract the most recent valid questions from a list of turns."""
+
+    questions = [
+        turn.question
+        for turn in turns
+        if isinstance(turn.question, str) and turn.question.strip()
+    ]
+
+    return questions[-limit:]
+
+
+# ---------------------------------------------------------
+# Prepare the first interview question
+# ---------------------------------------------------------
+
+
 async def prepare_first_question(
     request: InterviewPreviewRequest,
+    *,
+    db: Session | None = None,
+    user_id: int | None = None,
 ) -> tuple[
     RepositorySource,
     CodeEvidence,
     dict[str, str],
     list[CodeEvidence],
 ]:
-    """Fetch a repository, build an evidence pool, and generate a question."""
+    """
+    Fetch repository code, consider previous sessions, and generate
+    the opening question.
+
+    Authenticated starts provide db and user_id, allowing previous
+    interview history to influence evidence selection.
+    Public preview requests do not access saved interview history.
+    """
 
     repository = await fetch_repository_source(
         request.github_url
     )
 
-    candidates = select_code_candidates(repository)
+    # Keep a broader evidence pool so later questions can explore
+    # other functions and classes.
+    candidates = select_code_candidates(
+        repository,
+        max_candidates=30,
+    )
 
     if not candidates:
         raise LLMServiceError(
             "No suitable code evidence was found."
         )
 
-    evidence = candidates[0]
+    historical_turns: list[InterviewTurn] = []
+
+    if db is not None and user_id is not None:
+        historical_turns = load_repository_history(
+            db=db,
+            user_id=user_id,
+            owner=repository.owner,
+            repo_name=repository.repo_name,
+            limit=100,
+        )
+
+    evidence_usage = build_evidence_usage(
+        historical_turns
+    )
+
+    previous_questions = questions_from_turns(
+        historical_turns,
+        limit=25,
+    )
+
+    # Prefer code evidence that has appeared less frequently in
+    # the user's previous interviews on this repository.
+    evidence = select_least_used_candidate(
+        candidates=candidates,
+        evidence_usage=evidence_usage,
+        previous_questions=previous_questions,
+    )
 
     generated = await generate_first_question(
         repository=repository,
         evidence=evidence,
         difficulty=request.difficulty,
         focus=request.focus,
+        previous_questions=previous_questions,
     )
 
     return (
@@ -212,11 +340,7 @@ def get_owned_session_or_404(
     session_id: int,
     user_id: int,
 ) -> InterviewSession:
-    """
-    Retrieve a session only if it belongs to the authenticated user.
-
-    Filtering by both IDs prevents access to another user's session.
-    """
+    """Retrieve a session only if it belongs to the authenticated user."""
 
     session = db.scalar(
         select(InterviewSession).where(
@@ -243,14 +367,14 @@ def get_owned_session_or_404(
     "/preview",
     response_model=InterviewPreviewResponse,
     dependencies=[
-    Depends(
-        rate_limit(
-            scope="interview_preview",
-            limit=10,
-            window_seconds=60,
+        Depends(
+            rate_limit(
+                scope="interview_preview",
+                limit=10,
+                window_seconds=60,
+            )
         )
-    )
-]
+    ],
 )
 async def create_interview_preview(
     request: InterviewPreviewRequest,
@@ -258,8 +382,8 @@ async def create_interview_preview(
     """
     Generate a question without creating a persistent session.
 
-    This endpoint remains public because it does not create
-    a saved interview or modify a user's interview history.
+    This endpoint remains public because it does not create a saved
+    interview or modify a user's interview history.
     """
 
     try:
@@ -307,14 +431,14 @@ async def create_interview_preview(
     response_model=InterviewStartResponse,
     status_code=status.HTTP_201_CREATED,
     dependencies=[
-    Depends(
-        rate_limit(
-            scope="interview_start",
-            limit=5,
-            window_seconds=60,
+        Depends(
+            rate_limit(
+                scope="interview_start",
+                limit=5,
+                window_seconds=60,
+            )
         )
-    )
-]
+    ],
 )
 async def start_interview(
     request: InterviewStartRequest,
@@ -329,7 +453,11 @@ async def start_interview(
             evidence,
             generated,
             candidates,
-        ) = await prepare_first_question(request)
+        ) = await prepare_first_question(
+            request,
+            db=db,
+            user_id=current_user.id,
+        )
 
     except (
         RepositoryFetchError,
@@ -405,14 +533,14 @@ async def start_interview(
     "/{session_id}/answers",
     response_model=InterviewAnswerResponse,
     dependencies=[
-    Depends(
-        rate_limit(
-            scope="interview_answers",
-            limit=10,
-            window_seconds=60,
+        Depends(
+            rate_limit(
+                scope="interview_answers",
+                limit=10,
+                window_seconds=60,
+            )
         )
-    )
-]
+    ],
 )
 async def submit_answer(
     session_id: int,
@@ -462,7 +590,7 @@ async def submit_answer(
         ).all()
     )
 
-    # Include a limited history to support adaptive evaluation.
+    # Include a limited history to support adaptive answer evaluation.
     prior_answered_turns = [
         turn
         for turn in all_turns
@@ -513,34 +641,90 @@ async def submit_answer(
     next_evidence = None
     generated = None
 
-    # Generate a follow-up only when the interview has remaining turns.
+    # -----------------------------------------------------
+    # Generate the next question
+    # -----------------------------------------------------
+
     if generate_follow_up:
+        # Evidence already used within this interview.
         used_evidence = {
             evidence_key_from_turn(turn)
             for turn in all_turns
         }
 
-        # Prefer code evidence that has not been used before.
+        # Retrieve previous turns from this user's other interviews
+        # on the same repository. Do not include the current session.
+        historical_turns = load_repository_history(
+            db=db,
+            user_id=current_user.id,
+            owner=interview_session.owner,
+            repo_name=interview_session.repo_name,
+            exclude_session_id=interview_session.id,
+            limit=100,
+        )
+
+        # Include both prior interviews and this session. This matters when
+        # every candidate has already been used in the current interview:
+        # choose the least-used (path, symbol) across the full history.
+        combined_evidence_usage = build_evidence_usage(
+            historical_turns + all_turns
+        )
+
+        historical_questions = questions_from_turns(
+            historical_turns,
+            limit=100,
+        )
+
+        current_questions = questions_from_turns(
+            all_turns,
+            limit=100,
+        )
+
+        # The generator uses this history to discourage repeated questions.
+        previous_questions = (
+            historical_questions + current_questions
+        )[-25:]
+
+        # Restore valid candidates from the session's saved JSON pool.
+        pool_candidates: list[CodeEvidence] = []
+
         for item in interview_session.question_pool or []:
             candidate = evidence_from_pool(item)
 
-            if candidate is None:
-                continue
+            if candidate is not None:
+                pool_candidates.append(candidate)
 
-            candidate_key = evidence_key(
+        # First, prefer evidence not yet used in this session.
+        unused_candidates = [
+            candidate
+            for candidate in pool_candidates
+            if evidence_key(
                 candidate.path,
                 candidate.symbol,
                 candidate.start_line,
                 candidate.end_line,
             )
+            not in used_evidence
+        ]
 
-            if candidate_key not in used_evidence:
-                next_evidence = candidate
-                break
+        if unused_candidates:
+            next_evidence = select_least_used_candidate(
+                candidates=unused_candidates,
+                evidence_usage=combined_evidence_usage,
+                previous_questions=previous_questions,
+            )
 
-        # Small repositories may not have enough distinct code symbols.
-        # Reusing the current evidence allows a deeper follow-up question.
-        if next_evidence is None:
+        elif pool_candidates:
+            # When all evidence has been used in the current session,
+            # choose the least-used candidate from the full pool.
+            next_evidence = select_least_used_candidate(
+                candidates=pool_candidates,
+                evidence_usage=combined_evidence_usage,
+                previous_questions=previous_questions,
+            )
+
+        else:
+            # Fallback for older sessions with an empty or invalid pool.
             next_evidence = CodeEvidence(
                 path=current_turn.evidence_path,
                 symbol=current_turn.evidence_symbol,
@@ -548,11 +732,6 @@ async def submit_answer(
                 end_line=current_turn.evidence_end_line,
                 excerpt=current_turn.evidence_excerpt,
             )
-
-        previous_questions = [
-            turn.question
-            for turn in all_turns
-        ]
 
         try:
             generated = await generate_question_for_evidence(
@@ -577,7 +756,10 @@ async def submit_answer(
                 detail=str(exc),
             ) from exc
 
-    # Calculate the answer score from the four rubric dimensions.
+    # -----------------------------------------------------
+    # Calculate and persist the answer evaluation
+    # -----------------------------------------------------
+
     rubric_data = evaluation.rubric.model_dump()
     rubric_values = list(rubric_data.values())
 
@@ -585,7 +767,6 @@ async def submit_answer(
         sum(rubric_values) / len(rubric_values) + 0.5
     )
 
-    # Persist the submitted answer and its evaluation.
     current_turn.answer = request.answer
     current_turn.score = overall_score
     current_turn.rubric = rubric_data
@@ -721,14 +902,14 @@ def get_interview_session(
     "/{session_id}/report",
     response_model=InterviewReportResponse,
     dependencies=[
-    Depends(
-        rate_limit(
-            scope="interview_report",
-            limit=5,
-            window_seconds=60,
+        Depends(
+            rate_limit(
+                scope="interview_report",
+                limit=5,
+                window_seconds=60,
+            )
         )
-    )
-]
+    ],
 )
 async def create_interview_report(
     session_id: int,
@@ -755,14 +936,14 @@ async def create_interview_report(
             detail="Complete the interview before generating its report.",
         )
 
-    # Return the previously saved report without another LLM request.
+    # Reuse a saved report unless regeneration was requested.
     if interview_session.report and not regenerate:
         try:
             return InterviewReportResponse.model_validate(
                 interview_session.report
             )
         except Exception:
-            # If an older cached value cannot be validated, regenerate it.
+            # Older cached content may not match the current schema.
             pass
 
     turns = list(
@@ -785,19 +966,18 @@ async def create_interview_report(
             detail="This interview has no evaluated answers.",
         )
 
-    # Overall session score is the mean of per-question scores.
     scores = [
         turn.score
         for turn in answered_turns
         if turn.score is not None
     ]
 
-    overall_score = round(
-        sum(scores) / len(scores),
-        2,
-    ) if scores else 0.0
+    overall_score = (
+        round(sum(scores) / len(scores), 2)
+        if scores
+        else 0.0
+    )
 
-    # Calculate a mean for each of the four evaluation dimensions.
     rubric_dimensions = (
         "technical_correctness",
         "reasoning",
@@ -882,7 +1062,7 @@ async def create_interview_report(
         report_generated_at=generated_at,
     )
 
-    # Store the report as JSON for later retrieval.
+    # Save the report as JSON so future requests can reuse it.
     interview_session.report = report.model_dump(mode="json")
     interview_session.report_generated_at = generated_at
     interview_session.updated_at = generated_at

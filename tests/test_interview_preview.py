@@ -52,6 +52,7 @@ def test_interview_preview_returns_question(
         evidence,
         difficulty,
         focus,
+        previous_questions=None,
     ):
         assert evidence.path == "app/calculator.py"
         assert evidence.symbol == "calculate_total"

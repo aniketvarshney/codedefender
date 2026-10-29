@@ -2,13 +2,38 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
-
-from app.models.interview import InterviewSession
 from app.schemas.interview import AnswerEvaluation, AnswerRubric
-from app.services.question_generator import CodeEvidence
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
+
+from app.models.interview import InterviewSession, InterviewTurn
+from app.services.answer_evaluator import AnswerEvaluatorError
+from app.services.question_generator import (
+    CodeEvidence,
+    LLMServiceError,
+)
 
 from conftest import TestingSessionLocal
 
+
+
+def assert_interview_answer_remains_saved(
+    session_id,
+    expected_status,
+    expected_answers,
+):
+    with TestingSessionLocal() as db:
+        session = db.get(InterviewSession, session_id)
+        turns = (
+            db.query(InterviewTurn)
+            .filter_by(session_id=session_id)
+            .order_by(InterviewTurn.turn_number)
+            .all()
+        )
+
+        assert session is not None
+        assert session.status == expected_status
+        assert [turn.answer for turn in turns] == expected_answers
 
 def install_fake_services(monkeypatch: pytest.MonkeyPatch):
     """
@@ -71,8 +96,11 @@ def install_fake_services(monkeypatch: pytest.MonkeyPatch):
     async def fake_fetch_repository_source(github_url: str):
         return repository
 
-    def fake_select_code_candidates(repository_source):
-        return candidates
+    def fake_select_code_candidates(
+        repository_source,
+        max_candidates=10,
+    ):
+        return candidates[:max_candidates]
 
     async def fake_generate_first_question(**kwargs):
         evidence = kwargs["evidence"]
@@ -297,8 +325,187 @@ def test_user_cannot_access_another_users_session(
     finally:
         db.close()
 
+        # Another user's interview must not be viewable.
     response = authenticated_client.get(
         f"/api/v1/interviews/{session_id}"
     )
 
     assert response.status_code == 404
+
+    # Another user must not be able to submit an answer either.
+    answer_response = authenticated_client.post(
+        f"/api/v1/interviews/{session_id}/answers",
+        json={
+            "answer": "This answer must not be processed.",
+        },
+    )
+
+    assert answer_response.status_code == 404
+    assert (
+        answer_response.json()["detail"]
+        == "Interview session not found."
+    )
+
+def start_state_test_interview(client, max_questions=2):
+    """Start an interview using the mocked services in this test module."""
+    response = client.post(
+        "/api/v1/interviews/start",
+        json={
+            "github_url": "https://github.com/example/sample-project",
+            "difficulty": "intermediate",
+            "focus": "python",
+            "max_questions": max_questions,
+        },
+    )
+
+    assert response.status_code == 201, response.text
+    return response.json()["session_id"]
+
+
+def assert_interview_answer_remains_unsaved(session_id):
+    """Verify a failed request did not partially update the interview."""
+    with TestingSessionLocal() as db:
+        session = db.get(InterviewSession, session_id)
+        turns = (
+            db.query(InterviewTurn)
+            .filter_by(session_id=session_id)
+            .all()
+        )
+
+        assert session is not None
+        assert session.status == "in_progress"
+        assert len(turns) == 1
+        assert turns[0].answer is None
+        assert turns[0].score is None
+
+
+def test_evaluator_failure_does_not_update_interview(
+    authenticated_client,
+    monkeypatch,
+):
+    install_fake_services(monkeypatch)
+    session_id = start_state_test_interview(authenticated_client)
+
+    async def fail_evaluation(**kwargs):
+        raise AnswerEvaluatorError("Simulated evaluator failure")
+
+    monkeypatch.setattr(
+        "app.api.interviews.evaluate_answer",
+        fail_evaluation,
+    )
+
+    response = authenticated_client.post(
+        f"/api/v1/interviews/{session_id}/answers",
+        json={"answer": "My test answer."},
+    )
+
+    assert response.status_code == 502
+    assert response.json()["detail"] == "Simulated evaluator failure"
+    assert_interview_answer_remains_unsaved(session_id)
+
+
+def test_follow_up_generation_failure_does_not_update_interview(
+    authenticated_client,
+    monkeypatch,
+):
+    install_fake_services(monkeypatch)
+    session_id = start_state_test_interview(authenticated_client)
+
+    async def fail_question_generation(**kwargs):
+        raise LLMServiceError("Simulated question generation failure")
+
+    monkeypatch.setattr(
+        "app.api.interviews.generate_question_for_evidence",
+        fail_question_generation,
+    )
+
+    response = authenticated_client.post(
+        f"/api/v1/interviews/{session_id}/answers",
+        json={"answer": "My test answer."},
+    )
+
+    assert response.status_code == 502
+    assert (
+        response.json()["detail"]
+        == "Simulated question generation failure"
+    )
+    assert_interview_answer_remains_unsaved(session_id)
+
+
+def test_database_commit_failure_rolls_back_answer(
+    authenticated_client,
+    monkeypatch,
+):
+    install_fake_services(monkeypatch)
+    session_id = start_state_test_interview(authenticated_client)
+
+    def fail_commit(self, *args, **kwargs):
+        raise SQLAlchemyError("Simulated database failure")
+
+    # Patch only after interview creation so setup can commit normally.
+    monkeypatch.setattr(Session, "commit", fail_commit)
+
+    response = authenticated_client.post(
+        f"/api/v1/interviews/{session_id}/answers",
+        json={"answer": "My test answer."},
+    )
+
+    assert response.status_code == 500
+    assert (
+        response.json()["detail"]
+        == "Could not save the evaluated answer."
+    )
+    assert_interview_answer_remains_unsaved(session_id)
+
+
+def test_completed_interview_rejects_another_answer(
+    authenticated_client,
+    monkeypatch,
+):
+    install_fake_services(monkeypatch)
+    session_id = start_state_test_interview(
+        authenticated_client,
+        max_questions=2,
+    )
+
+    # Answer the first question; the interview should continue.
+    first_response = authenticated_client.post(
+        f"/api/v1/interviews/{session_id}/answers",
+        json={"answer": "My first answer."},
+    )
+
+    assert first_response.status_code == 200
+    assert first_response.json()["session_status"] == "in_progress"
+    assert first_response.json()["next_question"] is not None
+
+    # Answer the second (final) question.
+    second_response = authenticated_client.post(
+        f"/api/v1/interviews/{session_id}/answers",
+        json={"answer": "My final answer."},
+    )
+
+    assert second_response.status_code == 200
+    assert second_response.json()["session_status"] == "completed"
+    assert second_response.json()["next_question"] is None
+
+    # A completed interview must reject any further answer.
+    third_response = authenticated_client.post(
+        f"/api/v1/interviews/{session_id}/answers",
+        json={"answer": "An extra answer."},
+    )
+
+    assert third_response.status_code == 409
+    assert (
+        third_response.json()["detail"]
+        == "This interview has already been completed."
+    )
+
+    # Verify that the rejected request changed nothing.
+    assert_interview_answer_remains_saved(
+        session_id,
+        expected_status="completed",
+        expected_answers=[
+            "My first answer.",
+            "My final answer.",
+        ],
+    )
