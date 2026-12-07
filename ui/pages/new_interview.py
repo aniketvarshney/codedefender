@@ -41,13 +41,14 @@ with st.form("repository_form"):
         focus = st.selectbox(
             "Interview focus",
             [
+                "code",
                 "python",
                 "backend",
                 "architecture",
                 "testing",
                 "mixed",
             ],
-            index=4,
+            index=5,
         )
 
     max_questions = st.selectbox(

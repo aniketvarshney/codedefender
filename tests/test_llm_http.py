@@ -188,3 +188,28 @@ def test_llm_request_log_includes_correlation_id_without_secrets(
     # The authorization token and candidate prompt must not be logged.
     assert HEADERS["Authorization"] not in caplog.text
     assert "Test message" not in caplog.text
+
+
+
+@pytest.mark.parametrize("retry_after, attempts", [("14", 2), ("60", 1), ("", 1)])
+def test_rate_limit_retries_only_within_wait_budget(retry_after, attempts):
+    async def run_test():
+        limited = make_response(429)
+        limited.headers["Retry-After"] = retry_after
+        client = make_mock_client(limited, make_response(200))
+        with (
+            patch("app.core.llm_http.httpx.AsyncClient", return_value=client),
+            patch("app.core.llm_http.asyncio.sleep", new_callable=AsyncMock) as sleep,
+        ):
+            response = await post_chat_completion(
+                url=URL, headers=HEADERS, payload=PAYLOAD
+            )
+        assert client.post.await_count == attempts
+        if attempts == 2:
+            assert response.status_code == 200
+            sleep.assert_awaited_once_with(14.0)
+        else:
+            assert response.status_code == 429
+            sleep.assert_not_awaited()
+
+    asyncio.run(run_test())

@@ -76,7 +76,8 @@ if submitted:
                 token=token,
             )
 
-            # The token belongs to this Streamlit session.
+            # Save the token in this browser tab before showing the workspace.
+            st.session_state.browser_session_action = "save"
             st.session_state.access_token = token
             st.session_state.user = profile
             st.session_state.notice = (

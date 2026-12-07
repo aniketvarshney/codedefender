@@ -1,6 +1,7 @@
 import streamlit as st
 
 from core.api_client import ApiError, api_request
+from core.session_route import selected_session
 
 
 # =========================================================
@@ -13,7 +14,7 @@ if not st.session_state.get("access_token"):
     st.warning("Please sign in first.")
     st.stop()
 
-session_id = st.session_state.get("active_report_session_id")
+session_id = selected_session("active_report_session_id")
 
 if session_id is None:
     st.info(

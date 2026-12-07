@@ -14,6 +14,10 @@ API_BASE_URL = os.getenv(
 class ApiError(Exception):
     """A readable error returned by the CodeDefender API."""
 
+    def __init__(self, message: str, status_code: int | None = None):
+        super().__init__(message)
+        self.status_code = status_code
+
 
 def api_request(
     method: str,
@@ -39,7 +43,10 @@ def api_request(
 
     # Send the request to FastAPI.
     try:
-        with httpx.Client(timeout=30.0) as client:
+        # Interview submissions can evaluate an answer and generate the
+        # next question, with a short provider backoff on either call.
+        timeout = 180.0 if method == "POST" and path.startswith("/interviews/") else 30.0
+        with httpx.Client(timeout=httpx.Timeout(timeout, connect=5.0)) as client:
             response = client.request(
                 method=method,
                 url=f"{API_BASE_URL}{path}",
@@ -102,7 +109,7 @@ def api_request(
                 f"Request failed with HTTP {response.status_code}."
             )
 
-        raise ApiError(detail)
+        raise ApiError(detail, status_code=response.status_code)
 
     # Return the parsed JSON data to the calling page.
     return payload

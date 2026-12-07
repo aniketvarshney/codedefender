@@ -89,7 +89,7 @@ if not items:
 else:
     for item in items:
         with st.container(border=True):
-            c1, c2, c3 = st.columns([3, 1, 1])
+            c1, c2, c3, action = st.columns([3, 1, 1, 1])
 
             with c1:
                 name = (
@@ -115,3 +115,30 @@ else:
                 st.write(
                     f"{item.get('questions_answered', 0)} answered"
                 )
+
+            with action:
+                session_id = item.get("session_id")
+                if (
+                    session_id is not None
+                    and item.get("status") == "completed"
+                    and st.button(
+                        "View report",
+                        key=f"dashboard_report_{session_id}",
+                        use_container_width=True,
+                    )
+                ):
+                    st.session_state.active_report_session_id = session_id
+                    st.switch_page("pages/report.py")
+
+                if (
+                    session_id is not None
+                    and item.get("status") == "in_progress"
+                    and st.button(
+                        "Resume",
+                        key=f"dashboard_resume_{session_id}",
+                        use_container_width=True,
+                    )
+                ):
+                    st.session_state.active_session_id = session_id
+                    st.session_state.last_answer_result = None
+                    st.switch_page("pages/interview.py")

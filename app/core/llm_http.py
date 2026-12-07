@@ -16,9 +16,10 @@ LLM_TIMEOUT = httpx.Timeout(
     pool=5.0,
 )
 
-# One original attempt plus one retry for connection failures.
+# One original attempt plus one retry for connection failures or short throttles.
 LLM_MAX_ATTEMPTS = 2
 LLM_RETRY_BACKOFF_SECONDS = 0.5
+LLM_MAX_RATE_LIMIT_WAIT_SECONDS = 20.0
 
 
 def _current_request_id() -> str:
@@ -145,6 +146,30 @@ async def post_chat_completion(
                 response.status_code,
                 duration_ms,
             )
+
+            if response.status_code == 429 and attempt_number < LLM_MAX_ATTEMPTS:
+                try:
+                    delay = float(response.headers.get("Retry-After", ""))
+                except ValueError:
+                    delay = -1
+
+                if 0 <= delay <= LLM_MAX_RATE_LIMIT_WAIT_SECONDS:
+                    await asyncio.sleep(max(delay, 1.0))
+                    continue
+
+            if response.is_success:
+                try:
+                    data = response.json()
+                except ValueError:
+                    data = None
+                usage = data.get("usage") if isinstance(data, dict) else None
+                if isinstance(usage, dict):
+                    counts = [usage.get(key) for key in ("prompt_tokens", "completion_tokens")]
+                    if all(type(count) is int for count in counts):
+                        logger.info(
+                            "llm_token_usage request_id=%s prompt=%d completion=%d",
+                            _current_request_id(), *counts,
+                        )
 
             # Return HTTP error responses to the service so its
             # existing status/error handling remains in control.

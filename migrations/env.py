@@ -7,6 +7,7 @@ from app.core.config import settings
 from app.db.session import Base
 from app.models.repository import Repository  # Registers the model
 from app.models.interview import InterviewSession, InterviewTurn
+from app.models.user import User
 
 config = context.config
 

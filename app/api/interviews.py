@@ -33,6 +33,8 @@ from app.services.answer_evaluator import (
 )
 
 from app.services.question_generator import (
+    evidence_with_related_code,
+    focus_for_turn,
     CodeEvidence,
     LLMConfigurationError,
     LLMServiceError,
@@ -293,11 +295,17 @@ async def prepare_first_question(
         previous_questions=previous_questions,
     )
 
+    question_focus = focus_for_turn(
+        request.focus, 1, getattr(request, "max_questions", 5)
+    )
+    if question_focus in {"architecture", "code", "python"}:
+        evidence = evidence_with_related_code(evidence, candidates)
+
     generated = await generate_first_question(
         repository=repository,
         evidence=evidence,
         difficulty=request.difficulty,
-        focus=request.focus,
+        focus=question_focus,
         previous_questions=previous_questions,
     )
 
@@ -562,26 +570,6 @@ async def submit_answer(
             detail="This interview has already been completed.",
         )
 
-    current_turn = db.scalar(
-        select(InterviewTurn)
-        .where(
-            InterviewTurn.session_id == session_id,
-            InterviewTurn.answer.is_(None),
-        )
-        .order_by(InterviewTurn.turn_number.desc())
-        .limit(1)
-    )
-
-    if current_turn is None:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="There is no unanswered question in this session.",
-        )
-
-    generate_follow_up = (
-        current_turn.turn_number < interview_session.max_questions
-    )
-
     all_turns = list(
         db.scalars(
             select(InterviewTurn)
@@ -589,6 +577,11 @@ async def submit_answer(
             .order_by(InterviewTurn.turn_number)
         ).all()
     )
+
+    current_turn = all_turns[-1] if all_turns else None
+    if current_turn is None or (current_turn.answer is None and request.answer is None):
+        raise HTTPException(status_code=409, detail="An unanswered question requires an answer.")
+    generate_follow_up = current_turn.turn_number < interview_session.max_questions
 
     # Include a limited history to support adaptive answer evaluation.
     prior_answered_turns = [
@@ -612,30 +605,65 @@ async def submit_answer(
         for turn in prior_answered_turns
     ]
 
-    # Evaluate the candidate's current answer.
-    try:
-        evaluation: AnswerEvaluation = await evaluate_answer(
-            question=current_turn.question,
-            answer=request.answer,
-            evidence_path=current_turn.evidence_path,
-            evidence_excerpt=current_turn.evidence_excerpt,
-            difficulty=interview_session.difficulty,
-            focus=interview_session.focus,
-            generate_follow_up=False,
-            history=history,
+    if current_turn.answer is None:
+        # Evaluate the candidate's current answer.
+        try:
+            evaluation: AnswerEvaluation = await evaluate_answer(
+                question=current_turn.question,
+                answer=request.answer,
+                evidence_path=current_turn.evidence_path,
+                evidence_excerpt=current_turn.evidence_excerpt,
+                difficulty=interview_session.difficulty,
+                focus=interview_session.focus,
+                generate_follow_up=False,
+                history=history,
+            )
+
+        except AnswerEvaluatorConfigurationError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=str(exc),
+            ) from exc
+
+        except AnswerEvaluatorError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=str(exc),
+            ) from exc
+
+        rubric_data = evaluation.rubric.model_dump()
+        rubric_values = list(rubric_data.values())
+
+        overall_score = int(
+            sum(rubric_values) / len(rubric_values) + 0.5
         )
 
-    except AnswerEvaluatorConfigurationError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=str(exc),
-        ) from exc
+        current_turn.answer = request.answer
+        current_turn.score = overall_score
+        current_turn.rubric = rubric_data
+        current_turn.strengths = evaluation.strengths
+        current_turn.gaps = evaluation.gaps
+        current_turn.feedback = evaluation.feedback
+        current_turn.answered_at = datetime.now(timezone.utc)
 
-    except AnswerEvaluatorError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=str(exc),
-        ) from exc
+        if generate_follow_up:
+            interview_session.updated_at = current_turn.answered_at
+            try:
+                db.commit()
+            except SQLAlchemyError as exc:
+                db.rollback()
+                raise HTTPException(status_code=500, detail="Could not save the evaluated answer.") from exc
+
+    else:
+        if request.answer is not None and request.answer != current_turn.answer:
+            raise HTTPException(status_code=409, detail="This answer is already saved. Retry the next question.")
+        overall_score = current_turn.score
+        evaluation = AnswerEvaluation(
+            rubric=current_turn.rubric,
+            strengths=current_turn.strengths or [],
+            gaps=current_turn.gaps or [],
+            feedback=current_turn.feedback,
+        )
 
     next_turn = None
     next_evidence = None
@@ -648,7 +676,7 @@ async def submit_answer(
     if generate_follow_up:
         # Evidence already used within this interview.
         used_evidence = {
-            evidence_key_from_turn(turn)
+            (turn.evidence_path.lower(), turn.evidence_symbol.lower())
             for turn in all_turns
         }
 
@@ -698,12 +726,7 @@ async def submit_answer(
         unused_candidates = [
             candidate
             for candidate in pool_candidates
-            if evidence_key(
-                candidate.path,
-                candidate.symbol,
-                candidate.start_line,
-                candidate.end_line,
-            )
+            if (candidate.path.lower(), candidate.symbol.lower())
             not in used_evidence
         ]
 
@@ -733,15 +756,24 @@ async def submit_answer(
                 excerpt=current_turn.evidence_excerpt,
             )
 
+        question_focus = focus_for_turn(
+            interview_session.focus,
+            current_turn.turn_number + 1,
+            interview_session.max_questions,
+        )
+        if question_focus in {"architecture", "code", "python"}:
+            next_evidence = evidence_with_related_code(next_evidence, pool_candidates)
+
         try:
             generated = await generate_question_for_evidence(
                 owner=interview_session.owner,
                 repo_name=interview_session.repo_name,
                 evidence=next_evidence,
                 difficulty=interview_session.difficulty,
-                focus=interview_session.focus,
+                focus=question_focus,
                 previous_questions=previous_questions,
                 learning_gaps=evaluation.gaps,
+                turn_number=current_turn.turn_number + 1,
             )
 
         except LLMConfigurationError as exc:
@@ -759,21 +791,6 @@ async def submit_answer(
     # -----------------------------------------------------
     # Calculate and persist the answer evaluation
     # -----------------------------------------------------
-
-    rubric_data = evaluation.rubric.model_dump()
-    rubric_values = list(rubric_data.values())
-
-    overall_score = int(
-        sum(rubric_values) / len(rubric_values) + 0.5
-    )
-
-    current_turn.answer = request.answer
-    current_turn.score = overall_score
-    current_turn.rubric = rubric_data
-    current_turn.strengths = evaluation.strengths
-    current_turn.gaps = evaluation.gaps
-    current_turn.feedback = evaluation.feedback
-    current_turn.answered_at = datetime.now(timezone.utc)
 
     if generate_follow_up and generated and next_evidence:
         next_turn = InterviewTurn(

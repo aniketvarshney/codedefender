@@ -3,6 +3,7 @@ import hashlib
 import streamlit as st
 
 from core.api_client import ApiError, api_request
+from core.session_route import selected_session
 
 
 # =========================================================
@@ -11,7 +12,7 @@ from core.api_client import ApiError, api_request
 
 st.title("Interview workspace")
 
-session_id = st.session_state.get("active_session_id")
+session_id = selected_session("active_session_id")
 
 if not st.session_state.get("access_token"):
     st.warning("Please sign in first.")
@@ -25,6 +26,9 @@ if session_id is None:
 
     if st.button("New interview"):
         st.switch_page("pages/new_interview.py")
+
+    if st.button("Open interview history"):
+        st.switch_page("pages/history.py")
 
     st.stop()
 
@@ -176,6 +180,20 @@ st.caption(f"Repository: {repository_name}")
 if session_data.get("difficulty"):
     st.caption(f"Difficulty: {session_data['difficulty']}")
 
+if not question and get_session_status(session_data) == "in_progress" and session_data.get("questions_answered"):
+    st.info("Your answer is saved. Continue to generate the next question.")
+    if st.button("Retry next question", type="primary"):
+        try:
+            with st.spinner("Generating the next question..."):
+                result = api_request(
+                    "POST", f"/interviews/{session_id}/answers", json_data={}
+                )
+            st.session_state.last_answer_result = result
+            st.rerun()
+        except ApiError as exc:
+            st.error(str(exc))
+    st.stop()
+
 if not question:
     st.warning(
         "The session loaded, but the current question "
@@ -187,7 +205,39 @@ if not question:
 
     st.stop()
 
+current_question = session_data.get("current_question")
+if isinstance(current_question, dict):
+    turn_number = safe_integer(current_question.get("turn_number"))
+    max_questions = safe_integer(session_data.get("max_questions"))
+    if turn_number and max_questions:
+        st.caption(f"Question {turn_number} of {max_questions}")
+
 st.subheader(question)
+evidence = (
+    current_question.get("evidence")
+    if isinstance(current_question, dict)
+    else None
+)
+excerpt = evidence.get("excerpt") if isinstance(evidence, dict) else None
+
+is_experience_question = (
+    isinstance(current_question, dict)
+    and current_question.get("focus_area") == "Project experience"
+)
+
+if is_experience_question:
+    st.caption("Answer from your own experience on this project.")
+elif isinstance(excerpt, str) and excerpt.strip():
+    with st.expander("Source code for this question", expanded=True):
+        path = evidence.get("path")
+        if path:
+            start_line = evidence.get("start_line")
+            end_line = evidence.get("end_line")
+            location = f"{path}:{start_line}-{end_line}" if start_line and end_line else path
+            st.caption(location)
+        st.code(excerpt, language=None)
+else:
+    st.warning("The source excerpt is unavailable for this question.")
 
 # IMPORTANT:
 # Generate a different widget key for every question.
@@ -269,6 +319,7 @@ if submitted:
 
         except ApiError as exc:
             st.error(str(exc))
+            st.info("If your answer was saved, reopen this interview to retry the next question.")
 
 
 # =========================================================

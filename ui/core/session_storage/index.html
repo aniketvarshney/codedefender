@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>CodeDefender session</title></head>
+<body>
+<script>
+const key = "codedefender.access_token";
+function send(type, fields = {}) {
+  window.parent.postMessage({isStreamlitMessage: true, type, ...fields}, location.origin);
+}
+window.addEventListener("message", event => {
+  if (event.source !== window.parent || event.origin !== location.origin ||
+      event.data?.type !== "streamlit:render") return;
+  const {action, token} = event.data.args;
+  let saved = null;
+  try {
+    if (action === "save") sessionStorage.setItem(key, token);
+    if (action === "clear") sessionStorage.removeItem(key);
+    saved = sessionStorage.getItem(key);
+  } catch {
+    // The current Streamlit session remains usable if storage is blocked.
+  }
+  send("streamlit:setComponentValue", {value: {token: saved, action}, dataType: "json"});
+});
+send("streamlit:componentReady", {apiVersion: 1});
+send("streamlit:setFrameHeight", {height: 0});
+</script>
+</body>
+</html>

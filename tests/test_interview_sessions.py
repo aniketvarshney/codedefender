@@ -404,7 +404,7 @@ def test_evaluator_failure_does_not_update_interview(
     assert_interview_answer_remains_unsaved(session_id)
 
 
-def test_follow_up_generation_failure_does_not_update_interview(
+def test_follow_up_generation_failure_preserves_evaluated_answer(
     authenticated_client,
     monkeypatch,
 ):
@@ -429,7 +429,20 @@ def test_follow_up_generation_failure_does_not_update_interview(
         response.json()["detail"]
         == "Simulated question generation failure"
     )
-    assert_interview_answer_remains_unsaved(session_id)
+    path = f"/api/v1/interviews/{session_id}"
+    state = authenticated_client.get(path).json()
+    assert state["questions_answered"] == 1
+    assert state["current_question"] is None
+
+    install_fake_services(monkeypatch)
+
+    async def unexpected_evaluation(**kwargs):
+        pytest.fail("Retry must reuse the saved evaluation")
+
+    monkeypatch.setattr("app.api.interviews.evaluate_answer", unexpected_evaluation)
+    retry = authenticated_client.post(f"{path}/answers", json={})
+    assert retry.status_code == 200, retry.text
+    assert retry.json()["next_question"]["turn_number"] == 2
 
 
 def test_database_commit_failure_rolls_back_answer(

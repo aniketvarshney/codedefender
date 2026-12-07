@@ -9,7 +9,7 @@ services:
       POSTGRES_PASSWORD: codedefender_local_dev
 
     ports:
-      - "5433:5432"
+      - "127.0.0.1:5433:5432"
 
     volumes:
       - codedefender_postgres_data:/var/lib/postgresql/data
@@ -40,10 +40,32 @@ services:
       DATABASE_URL: postgresql+psycopg://codedefender:codedefender_local_dev@db:5432/codedefender
 
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
+
+    command: ["sh", "-c", "alembic upgrade head && exec python -m uvicorn app.main:app --host 0.0.0.0 --port 8000"]
+
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=2).read()"]
+      interval: 10s
+      timeout: 3s
+      start_period: 30s
+      retries: 5
 
     depends_on:
       db:
+        condition: service_healthy
+
+  ui:
+    build:
+      context: ./ui
+    init: true
+    restart: unless-stopped
+    environment:
+      CODEDEFENDER_API_URL: http://app:8000/api/v1
+    ports:
+      - "127.0.0.1:8501:8501"
+    depends_on:
+      app:
         condition: service_healthy
 
 volumes:

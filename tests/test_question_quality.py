@@ -1,7 +1,9 @@
 import pytest
 
 from app.services.question_generator import (
+    CodeEvidence,
     _is_textbook_style,
+    _question_is_repetitive,
     _question_quality_issue,
 )
 
@@ -175,3 +177,55 @@ def test_rejects_question_over_50_words():
 
     assert issue is not None
     assert "too long" in issue
+
+def test_rejects_unnamed_downstream_behavior_but_allows_local_trace():
+    evidence = CodeEvidence(
+        path="src/nodes/reactnode.py",
+        symbol="retrieve_docs",
+        start_line=1,
+        end_line=3,
+        excerpt=(
+            "def retrieve_docs(self, state):\n"
+            "    docs = self.retriever.invoke(state.question)\n"
+            "    return RAGState(retrieved_docs=docs)"
+        ),
+    )
+    unsupported = (
+        "If the retriever returns None, why could that break subsequent steps?"
+    )
+    local_trace = (
+        "If the retriever returns None, what does retrieve_docs pass "
+        "to RAGState for retrieved_docs?"
+    )
+
+    issue = _question_quality_issue(unsupported, [], evidence)
+    assert issue is not None
+    assert "unnamed downstream behavior" in issue
+    assert _question_quality_issue(local_trace, [], evidence) is None
+
+
+def test_detects_repeated_exception_printing_question_across_interviews():
+    previous = (
+        "If self.error_message is None, what will __str__ return "
+        "and what issue could arise when printing the exception?"
+    )
+    repeated = (
+        "What happens if self.error_message is None when __str__ returns it, "
+        "and how could this affect exception printing?"
+    )
+    different = "If self.error_message is None, what does __str__ return?"
+
+    assert _question_is_repetitive(repeated, [previous])
+    assert not _question_is_repetitive(different, [previous])
+
+
+def test_intermediate_followup_trace_detection():
+    from app.services.question_generator import _is_simple_code_trace
+
+    assert _is_simple_code_trace("What path is passed to validate and why?")
+    assert _is_simple_code_trace("What directory path will be passed to validate?")
+    assert _is_simple_code_trace("What will be the value of the errors attribute?")
+    assert _is_simple_code_trace("What will its errors attribute contain?")
+    assert not _is_simple_code_trace(
+        "How would you test that path normalization happens before validation?"
+    )

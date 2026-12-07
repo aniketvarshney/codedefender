@@ -23,6 +23,7 @@ Difficulty = Literal[
 ]
 
 InterviewFocus = Literal[
+    "code",
     "python",
     "backend",
     "architecture",
@@ -109,14 +110,17 @@ class InterviewStartRequest(InterviewPreviewRequest):
 
 
 class AnswerSubmissionRequest(BaseModel):
-    answer: str = Field(
+    answer: str | None = Field(
+        default=None,
         min_length=1,
         max_length=12000,
     )
 
     @field_validator("answer")
     @classmethod
-    def validate_answer(cls, value: str) -> str:
+    def validate_answer(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
         value = value.strip()
 
         if not value:
