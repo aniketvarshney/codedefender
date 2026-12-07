@@ -5,10 +5,14 @@ import httpx
 import streamlit as st
 
 
-API_BASE_URL = os.getenv(
-    "CODEDEFENDER_API_URL",
-    "http://localhost:8000/api/v1",
-).rstrip("/")
+def get_api_base_url() -> str:
+    configured_url = os.getenv("CODEDEFENDER_API_URL")
+    if not configured_url:
+        try:
+            configured_url = st.secrets.get("CODEDEFENDER_API_URL")
+        except FileNotFoundError:
+            pass
+    return (configured_url or "http://localhost:8000/api/v1").strip().rstrip("/")
 
 
 class ApiError(Exception):
@@ -49,7 +53,7 @@ def api_request(
         with httpx.Client(timeout=httpx.Timeout(timeout, connect=5.0)) as client:
             response = client.request(
                 method=method,
-                url=f"{API_BASE_URL}{path}",
+                url=f"{get_api_base_url()}{path}",
                 headers=headers,
                 json=json_data,
                 data=form_data,
