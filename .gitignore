@@ -30,3 +30,7 @@ htmlcov/
 
 # Local backup files
 *.bak
+
+# Frontend dependencies and build
+/ui/node_modules/
+/ui/dist/

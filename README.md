@@ -15,7 +15,7 @@ Prerequisites: Docker with Compose and a Groq API key.
 3. Run `docker compose up --build -d`.
 
 Compose starts PostgreSQL, applies Alembic migrations before starting the
-FastAPI backend, and starts Streamlit once the API is ready.
+FastAPI backend, and serves the React frontend once the API is ready.
 
 - UI: http://localhost:8501
 - API documentation: http://localhost:8000/docs
@@ -47,8 +47,8 @@ STAGING_ENV_FILE=/path/to/staging.env docker compose -f compose.staging.yaml up 
 
 The API is reachable only within the Compose network and the UI listens on the
 host loopback at port 8502 by default. Use an SSH tunnel for private testing,
-or put an access-controlled HTTPS reverse proxy in front of Streamlit with
-WebSocket support. Do not publish the database or API directly.
+or put an access-controlled HTTPS reverse proxy in front of the UI.
+The UI forwards its API requests to FastAPI over the Compose network.
 
 Verify sign-in, interview refresh, all five answers, and report viewing and
 refresh in Chrome using a staging account before promoting a release.
@@ -62,4 +62,16 @@ python -m pip install -r requirements.txt pytest
 python -m pytest -q
 ```
 
-The UI has separate dependencies in `ui/requirements.txt`.
+## Frontend development
+
+With Node.js 22.12 or later and FastAPI running on port 8000:
+
+```sh
+npm --prefix ui ci
+npm --prefix ui run dev
+```
+
+Open http://localhost:8501. Set `CODEDEFENDER_API_URL` when starting the dev
+server to use a different FastAPI base URL. It defaults to
+`http://127.0.0.1:8000/api/v1`. Build the static frontend with
+`npm --prefix ui run build`.
