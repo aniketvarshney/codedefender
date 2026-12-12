@@ -53,6 +53,15 @@ The UI forwards its API requests to FastAPI over the Compose network.
 Verify sign-in, interview refresh, all five answers, and report viewing and
 refresh in Chrome using a staging account before promoting a release.
 
+## Frontend on Render
+
+To connect the React frontend to an existing Render API, create a Docker web
+service from this repository with branch `main`, root directory `ui`,
+Dockerfile path `./Dockerfile`, and health check path `/`. Set
+`CODEDEFENDER_API_URL` to the backend's HTTPS URL followed by `/api/v1`
+without a trailing slash. The frontend listens on Render's `PORT` and
+forwards API requests to the existing backend.
+
 ## Tests
 
 With Python 3.12 and a configured virtual environment:
